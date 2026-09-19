@@ -1,0 +1,56 @@
+{
+  "name": "siftstack",
+  "owner": {
+    "name": "DataSift",
+    "url": "https://github.com/DataSift-Ty-Personal/SiftStack"
+  },
+  "description": "SiftStack REI plugins: end-to-end deal analysis and Sift CRM operations for real estate wholesaling.",
+  "version": "1.0.0",
+  "metadata": {
+    "pluginRoot": "./plugins"
+  },
+  "plugins": [
+    {
+      "name": "deal-analyzer",
+      "source": "./plugins/deal-analyzer",
+      "description": "End-to-end investment property deal analysis: photos to comps to rehab estimate to offer strategy.",
+      "displayName": "Deal Analyzer",
+      "version": "0.1.0",
+      "author": {
+        "name": "DataSift"
+      },
+      "repository": "https://github.com/DataSift-Ty-Personal/SiftStack",
+      "category": "real-estate",
+      "keywords": [
+        "real-estate",
+        "comping",
+        "rehab",
+        "deal-analysis",
+        "wholesaling",
+        "ARV",
+        "investment-property"
+      ]
+    },
+    {
+      "name": "sift-operations",
+      "source": "./plugins/sift-operations",
+      "description": "Sift operations encyclopedia: sequences, sequential presets, SiftLine boards, drip campaigns, events, tasks, filters, tags and skip tracing workflows.",
+      "displayName": "Sift Operations",
+      "version": "1.0.0",
+      "author": {
+        "name": "DataFlik"
+      },
+      "repository": "https://github.com/DataSift-Ty-Personal/SiftStack",
+      "category": "real-estate",
+      "keywords": [
+        "sift",
+        "sequences",
+        "presets",
+        "workflows",
+        "automation",
+        "real-estate",
+        "wholesaling"
+      ]
+    }
+  ]
+}
