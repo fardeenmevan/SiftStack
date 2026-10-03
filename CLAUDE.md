@@ -1439,3 +1439,375 @@ plugin-name.plugin (ZIP containing):
 │       └── references/
 └── README.md
 ```
+
+## Foreclosure Listings: multi-state law-firm pull (build 1.0.53, 2026-09-22)
+
+`src/foreclosure_listings/` pulls foreclosure sale listings from every firm that
+publishes them in a state and writes one skip-trace-ready CSV of properties never
+seen before. **Alabama is live with 6 of 8 sources; the core is state-agnostic and
+adding a state is adding a folder** under `states/`. Runbook:
+`deploy/FORECLOSURE_LISTINGS_RUNBOOK.md`. Local and manual by design -- no
+scheduler until the row-count floors have been calibrated from real runs.
+
+```bash
+python src/foreclosure_listings/run.py --doctor
+python src/foreclosure_listings/run.py --state AL
+python src/foreclosure_listings/run.py --state AL --sources halliday_watkins --dry-run
+python src/foreclosure_listings/run.py --state AL --replay 2026-09-22   # re-parse saved bytes
+```
+
+**THE MULTI-STATE CASE IS NOT SPECULATIVE: all 8 sources are already
+state-parameterized.** Foreclosure Hotline's own dropdown offers AL/GA/IL/MS/TX,
+Brock & Scott takes `_sft_foreclosure_state=al`, Halliday serves `/live/AL/`,
+Tiffany is `PendingSalesAl.aspx`, and alabamapublicnotices.com runs the same
+vendor platform as tnpublicnotice.com which `src/scraper.py` already drives.
+
+**Fetch and parse are separate, and `ParseContext` carries no transports.** A
+parser structurally cannot reach the network, which is what makes every run
+replayable: `snapshots.py` archives raw bytes by content hash (the
+`knox_condemnations` trick, because these sources overwrite their own files) and
+`--replay <date>` re-parses them with today's code. Same path the tests use.
+
+**Six of eight sources need nothing but `requests`.** Playwright is used for
+exactly one (Aldridge Pite) and the reason is recorded on the spec.
+
+### What each source actually turned out to be (all verified live 2026-09-22)
+
+- **Tiffany & Bosco, 322 rows.** ASP.NET WebForms; a postback is just a form POST
+  echoing `__VIEWSTATE`, so no browser. `ddlNumRows=300` is the largest page size
+  and the range holds 322, so **pagination is not optional** -- the ListView pager
+  is driven by `__doPostBack` and the site's own "Files 1 - 300 (of 322 Total)"
+  counter is the stop condition. Results are a ListView with **no header row**, so
+  the shape contract is the set of `ListView1_<name>_<N>` element names; file
+  number and county have no id and are read positionally from an id-anchored row.
+- **LOGS Legal, 151 rows.** The HTML page has zero rows; the data is an embedded
+  **public Power BI report**, queried over REST with the resource key from the
+  iframe's `r=` parameter. **The site's own visual shows only 13 because it filters
+  to a rolling 10-day window** -- that is the publisher's display choice, not a
+  date filter, and inheriting it would cap the pull. The advertised
+  `wabi-...-redirect` host 403s every route; `-api` is what answers. **`SALES_DATE`
+  holds the ORIGINAL date and a postponement appears only in `SALE_DATE`'s prose**
+  ("10/15/26 Postponed Until 12/03"), so the effective date is parsed from the text
+  with the year inferred forward. The dataset carries one row per SCHEDULING EVENT,
+  so a postponed sale arrives twice; the clean record is offered to the deduper
+  first, which recovered 2 live sales a stale "Cancelled" row was suppressing.
+- **LOGS: the host page went behind Cloudflare on 2026-09-28, the report did not.**
+  All of logs.com (homepage included) now answers 403 `Cf-Mitigated: challenge`
+  to any plain client, while the Microsoft-hosted Power BI report stays public.
+  The page was only ever the place to read the resource key, so every live
+  fetch now saves `{key, embed_url, seen_on}` to `_state/powerbi_embeds.json`
+  and a blocked page falls back to it. The run stays OK but carries a
+  `warn logs_legal: ... key cached on <date>` line. A republished report
+  changes the key; the stale key then raises BLOCKED naming the cache date, so
+  it can never read as an empty report. Fix then: one browser visit to the
+  page, copy the `app.powerbi.com/view?r=` link into the cache.
+- **Foreclosure Hotline, 130 rows. THE DATA IS COLUMN-MAJOR** -- six `<td>` cells
+  each holding an entire column separated by `<br>`, records matched by vertical
+  position. Splitting on runs of 2+ `<br>` returns **53 bid entries against 130
+  records** because adjacent blanks collapse, and zipping those would have
+  mis-attributed a bid to every row. Splitting on a SINGLE `<br>` gives exactly 3
+  line-slots per record in all six columns (391 lines each), and the adapter
+  refuses to parse unless every column agrees on its line count.
+- **Aldridge Pite, 111 rows.** Two independent walls: **Sucuri CloudProxy** answers
+  a plain fetch with a 307 JS challenge, and the table is built client-side by
+  Posts Table Pro. DataTables paints 25 rows at a time, so its API is driven to
+  draw all rows and its `recordsTotal` is written onto the element and asserted
+  against -- without that this source silently ships a quarter of the state. The
+  column labelled "DATE LISTED" holds the SALE date, asserted by requiring most of
+  it to be in the future.
+- **Halliday Watkins, 55 rows.** Static table, **header declares 8 columns and every
+  data row emits 7** (Sale Status omitted entirely). No state and no ZIP in the
+  address cell.
+- **Brock & Scott, 34 rows.** Declares its own total ("Showing 20 of 34"), which the
+  pagination loop asserts against. Street and city are divided by a **run of spaces**,
+  not a `<br>`.
+
+### The integrity layer, and what each check caught
+
+`rows_seen == listings + rejects + filtered` is asserted per source. `filtered` is
+a separate bucket from `rejects` on purpose: a sale that is too soon or already
+cancelled is a *decision* with its own reason, a reject is a row that could not be
+read, and the reject RATE is a shape alarm. Duplicate collapse is excluded from
+that rate -- counting LOGS's event-history rows as parse failures put a healthy
+source 25% over the ceiling.
+
+Shape checking is **two layers**, because each alone has a blind spot: a header
+contract that names what moved, plus per-column value validators that fire when
+more than 20% of a column's cells stop looking like their type. The second layer is
+what catches a site renaming a header while shifting the data underneath.
+
+**`shape.is_date` delegates to `normalize.parse_date`.** A hand-rolled numeric-only
+regex rejected Aldridge Pite's "October 29, 2026" on the first live run -- a
+validator stricter than the parser it guards fails a source over data the pipeline
+reads perfectly well.
+
+Exit codes extend `ftm_runner`: 0 ok / 1 a source failed / 2 misconfigured /
+3 blocked / **4 integrity failure, do not upload**. Precedence 2 > 4 > 3 > 1 > 0,
+because a blocked source is visibly absent while a corrupted CSV gets skip traced.
+
+### The deliverable, the ledger and the merge
+
+Six columns exactly: `Notes, Property Street, Property City, Property State,
+Property Zip Code, Foreclosure Case Number`. The file is **re-read after writing
+and checked** (column order, non-empty street/city, state == AL, 5-digit ZIP, Notes
+matching the agreed form); a failure is exit 4 rather than a warning, because "the
+file is wrong" is a different operator action from "a source is down".
+
+**The ledger keys on the PROPERTY, never the case number** -- eight publishers
+control their own numbering and any one renumbering would make all its listings
+look new at once. A postponed sale is therefore an update, not a new lead: the
+owner has not changed so the contact was already bought. An entry unseen for
+`EPISODE_GAP_DAYS` (270) **reopens as new**, because a house foreclosing again two
+years later is a fresh lead and a permanent memory would blind the operator to
+repeat distress. Every suppression is written to `_suppressed.csv`. The ledger is
+committed only AFTER the CSV is written and passes its check, and a failed
+source's rows never enter it (the `_revert_seen` discipline).
+
+**Merge is two-pass because three sources publish no ZIP.** ZIP-bearing rows group
+first; a ZIP-less row then attaches to a group with the same street, unit and date
+-- which is how a Halliday row inherits the ZIP that lets it ship. Attachment is
+REFUSED when more than one group matches, since the same street name exists in two
+ZIPs and guessing there would merge two different houses. **Measured: only 1
+property of 677 was published by more than one firm**, because servicers retain
+different firms -- and that one case was the same house with two different sale
+dates, which is what surfaced the need for within-run property dedupe (one owner,
+one phone call).
+
+`src/address_standardizer.py` gained three **default-preserving** parameters
+(`expected_state`, `default_lastline`, `fill_county`) rather than being forked; as
+written its line-129 guard rejected every non-TN result. Both existing TN callers
+pass positionals only, so they are byte-identical. Smarty runs AFTER the date
+filter (the biggest cost cut) and behind a disk cache; a hit caches forever, a miss
+for 30 days. **An absent Smarty verdict is not evidence of anything** -- rows whose
+source already publishes a ZIP and county ship without it, so the pipeline is
+useful before the token exists.
+
+**Tests: 78, no network** (`tests/test_foreclosure_listings_{normalize,shape,pipeline}.py`).
+The shape file is the highest-value one: a 7-cell row parses, a 6-cell row is
+rejected rather than left-shifted, an inserted column fails and names itself, and a
+renamed header with shifted data is caught by the value layer. The Power BI decoder
+is tested against the `R` repeat bitmask specifically -- ignoring it shifts a whole
+column downward and every row still decodes.
+
+- **ServiceLink, 92 rows (added 2026-09-22 from a DevTools capture).** A plain JSON
+  API at `/api/listingsvc/v1/listings` needing **no auth, no cookies and no headers**
+  -- a bare GET with no User-Agent returns the same 200. **THE ONLY AGGREGATOR:** its
+  records name the foreclosing firm and cover 14 of them, which is what finally
+  exercises the cross-source merge. Three parameter behaviours, each silent: the
+  browser's captured `AuctionEndDate=12-31-2026` is the site's own default and costs
+  **27 listings** (65 vs 92); `AuctionStartDate` and `AuctionEndDate` are **ignored
+  unless BOTH are sent**; and `limit` caps at exactly 100 (101 is a 400) while
+  **no pagination parameter works at all** -- `pageNum`, `pageSize`, `offset`, `skip`,
+  `from`, `start`, `page` and `pageNumber` each returned the identical first page, so
+  a naive loop re-reads page one forever. At 92 of 100 the cap is imminent, so a
+  declared count over the limit partitions into date windows and asserts the union.
+  Unlike LOGS, `foreclosureSaleDate` IS the new date on a postponement. 12 of 92 are
+  cancelled or already reverted to the lender and are filtered with their status as
+  the reason.
+
+**THE MERGE ONLY HAD WORK TO DO ONCE THE AGGREGATOR LANDED.** Across the six firm
+sources, exactly **1 property of 677** appeared twice, because servicers retain
+different firms. Adding ServiceLink took it to **37 merges of 748 listings ->
+711 properties**, every one pairing the aggregator with a firm. The single
+pre-ServiceLink overlap was the same house with two different sale dates from two
+firms, which is what surfaced the need for within-run property dedupe: the ledger
+deduped across runs but not within one, so one owner would have been skip traced
+twice in a single file.
+
+### First live run, and the three defects it surfaced (2026-09-22)
+
+**617 new properties across 58 counties, 6 of 7 sources, exit 1.** Tiffany 294,
+Aldridge 108, LOGS 73, ServiceLink 65, Halliday 48, Brock 29. Every Notes line
+matches the agreed form, every row carries a 5-digit ZIP and an AL state, the
+accounting identity balances on all 8 sources, and 1 row is held for review (a
+Halliday address Smarty could not resolve to a ZIP). Three rows were hand-checked
+against the live sites and matched exactly, including a Halliday row whose ZIP
+exists only because Smarty supplied it.
+
+**foreclosurehotline.net was down at the TCP layer** for the whole run: DNS
+resolves, ports 443 and 80 both time out, three attempts each. It served 130 rows
+earlier the same morning, so this is an outage at their end rather than a block
+on us -- a block refuses or challenges, it does not drop SYN. The run degraded
+exactly as designed: 6 sources shipped, the folder is marked `_INCOMPLETE`, and
+the missing source's listings never entered the ledger, so they are re-emitted
+whenever the site returns.
+
+**SMARTY IS NOW GATED ON WHAT THE DELIVERABLE IS ACTUALLY MISSING.** `resolve()`
+used to send every kept listing; it now sends only rows short of a ZIP or a
+county (`smarty.needs_lookup`), which is what the skip-trace file and the Notes
+line need. Measured on the live run: **0 billed** against 641 listings -- 592
+already carried both, 49 came from the disk cache. `--verify-all` turns the gate
+off. The cost of the gate is real and named in the code: a gated row also skips
+the county cross-check and USPS standardization, so a source publishing a wrong
+ZIP is believed.
+
+**THE RUN FOLDER WAS REUSED, AND A FAILED SOURCE LEFT YESTERDAY'S CSV BEHIND.**
+The folder is named for the date, so a second run the same day lands in the same
+one and overwrites the files it produces. A source that FAILS produces nothing,
+so `foreclosure_hotline.csv` from the 10:09 attempt survived inside a folder
+whose `_SUMMARY.txt` reported that source as 0 rows -- 116 stale rows an operator
+would have skip traced as current, which is precisely the leak this pipeline
+exists to prevent. `writers.prepare_run_dir()` now clears every artifact a
+complete run produces before the run starts. It also frees the `_INCOMPLETE`
+name: that folder existing from an earlier attempt made the end-of-run rename
+silently do nothing, leaving a partial run wearing a clean folder name. Losing a
+previous attempt's partial output is the cheaper mistake, because the snapshot
+archive still holds the bytes and `--replay` rebuilds it.
+
+**SPACING IS NOT A COUNTY MISMATCH.** A source writes `DeKalb` where Smarty
+returns `De Kalb`, and `St. Clair` meets `St Clair`. The raw string comparison
+turned that into a county-mismatch hold, which kept a perfectly good lead out of
+the file for a space. `_county_key()` compares letters and digits only. This was
+costing one real lead on the first run.
+
+**THE DELIVERABLE SHIPPED EIGHT PUBLISHERS' HOUSE STYLES, WHICH IS A
+SKIP-TRACE PROBLEM, NOT A COSMETIC ONE.** The first run's file carried "519
+Auburn Avenue" next to "576 Cave Rd", four spellings of the same county road
+("Co Rd 361", "County Rd 90", "County Road 588", "County Highway 57"),
+spelled-out post-directionals ("502 Haynes Road Northeast"), and "109 9Th
+Court West". A vendor matching on the address line pays for every one of
+those in misses. `normalize.standardize_street` is the fix: it is a sibling
+of `normalize_street`, not a replacement, because the two have opposite
+licences. The match key is only ever compared against its own output, so it
+can be as aggressive as it likes; the display line is read by a vendor, so it
+changes ONLY the tokens address grammar lets it identify -- the suffix slot,
+the two directional slots, ordinal casing and county-road naming -- and
+leaves every other token byte-identical. Title-casing the line would be the
+obvious shortcut and it turns "McNutt" into "Mcnutt". Output form
+deliberately matches Smarty's `delivery_line_1` ("519 Auburn Ave", not "519
+AUBURN AVE") so a locally standardized row and a Smarty-verified row are one
+string rather than two spellings. Measured on the live file: 242 of 757
+street lines rewritten, spelled-out suffixes 157 down to 0 genuine, and the
+17 that still read long are `Way` and `Loop`, which ARE their own USPS
+abbreviations.
+
+**THE SUFFIX SLOT IS POSITIONAL, AND THAT IS THE ENTIRE DIFFICULTY.** AVENUE
+and GREEN are both Publication 28 suffixes, so a table applied to any token
+renames the street: "5200 Avenue Q" becomes "5200 Ave Q" and "108 W Green"
+becomes "108 W Grn". A suffix is only a suffix when it is last, or
+second-to-last behind a post-directional, AND has at least one token of
+actual street NAME in front of it -- a line cannot be a house number, a
+directional and a suffix with no name at all. That last clause is what saves
+"108 W Green", and it costs the genuinely ambiguous "12 West Lane", which is
+the right way to be wrong. Both are pinned by tests.
+
+**COUNTY-ROAD CANONICALIZATION HAD TO GO IN THE MATCH KEY TOO, and forgetting
+it would have cost real money.** The ledger keys on `normalize_street`. Had
+display standardization rewritten "375 Co Rd 361" as "375 County Road 361"
+while the key did not follow, all 37 county-road properties would have hashed
+differently on the next run and been re-emitted as brand new leads -- one
+property, two paid skip traces. `test_standardizing_never_moves_the_ledger_key`
+asserts the pairing on every variant.
+
+**A bare appended unit reads as part of the street name.** "219 Pleasure
+Point Rd B3" looks like a road called "Rd B3"; it now ships as "219 Pleasure
+Point Rd # B3", which stays separable inside the one Property Street column
+the agreed six-column format allows.
+
+**The rebuild cost nothing and recovered a source.** `--replay 2026-09-22`
+re-parsed the archived snapshots with the new code and no site was touched,
+which included foreclosurehotline.net's bytes from the 10:09 fetch that
+succeeded before it went down. The run went from 6 sources and exit 1 to
+**7 of 7, exit 0, 718 new properties across 59 counties**, and the folder
+dropped its `_INCOMPLETE` marker. This is the snapshot archive paying for
+itself: the outage cost nothing because the bytes were already on disk. The
+ledger was archived to `ledger_history/ledger.pre-standardization.20260922.json`
+and reset so the corrected addresses are what gets recorded; the Smarty cache
+was deliberately kept, so the rebuild re-paid for nothing.
+
+**What the local table CANNOT do, and what Smarty is therefore still for:**
+supply a suffix that was never published ("108 W Green"), drop a
+neighbourhood that was ("1318 45th St Ensley"), correct a misspelling ("1403
+Magnolia Curn"), add ZIP+4, or confirm the address exists at all. After
+standardization exactly 8 of 718 streets still end in something that is not a
+suffix, directional or number, and 4 of those are correct as they stand.
+`--verify-all` buys the rest, once per property, since a cache hit is kept
+forever.
+
+**Tests: 91** across the three files, still no network.
+
+**Alabama Public Notices is NOT included, and the reason is not technical.**
+Investigated 2026-09-22: search is open and needs no credential (a ViewState POST,
+a built-in "Foreclosures" search, or the EXACT phrase "notice of mortgage
+foreclosure sale" returning ~1,080 notices/month), and each result links to
+`Details.aspx?SID=<session>&ID=<id>`. But the detail page -- the only place the
+property address appears, since the grid snippet is truncated to the mortgagor and
+lender -- states *"I may not engage in any unauthorized screen scraping, database
+scraping, or spidering ... You must complete the challenge in order to continue"*
+and carries reCAPTCHA and Turnstile markers. An explicit prohibition plus a control
+enforcing it, which none of the other seven sources have. The legitimate route is a
+Smart Search account, exactly how `src/scraper.py` reaches the same vendor's
+Tennessee site (`TN_USERNAME` / `TN_PASSWORD`), or an Alabama Press Association
+feed. Registered `enabled=False` with that reason so it appears in every summary.
+
+## Foreclosure Listings: Tennessee (build 1.0.54, 2026-10-03)
+
+Second state pack, `src/foreclosure_listings/states/tn/`, nine sources, eight
+live. Output lands in `output/foreclosure_listings/Tennessee/`, same layout and
+same six-column `tennessee_skiptrace_<date>.csv` as Alabama.
+
+```bash
+python src/foreclosure_listings/run.py --state TN
+python src/foreclosure_listings/run.py --state TN --refresh-powerbi   # re-read the LOGS key, opens a browser
+python tests/test_foreclosure_listings_tn.py                          # 16 tests, synthetic fixtures
+```
+
+**First live run: 950 listings -> 760 properties -> 739 new, 20 held for
+review, exit 0.** Better Choice 403 notices, Internet Postings 200, LOGS 138,
+Nationwide Posting 120, ServiceLink 110, RAS 84, Brock & Scott 36, Anchor 26.
+No source needs a browser on a scheduled run.
+
+**Brock & Scott, ServiceLink and LOGS moved into `foreclosure_listings/firms/`**,
+one class per firm bound to a state's spec and `CountyIndex`; each state's
+`sources/<key>.py` is now a ten-line wrapper. Proven safe by parsing all 42
+saved AL snapshot-days (7 sources x 6 days) before and after: byte-identical
+output. Do the same parity check before touching shared code again.
+
+**What each TN source turned out to be (all verified live 2026-10-03):**
+- **Better Choice Notices** is the biggest source and an aggregator: a React app
+  over a public JSON API (`api.betterchoicenotices.com/api/notices/?stateId=44`,
+  state id looked up from `/states/`). `searchFromDate=today` returns every
+  notice still running; an earlier date pulls in thousands of finished ones.
+  A POSTPONEMENT IS A NEW NOTICE under the same `bcns_id`, so the newest
+  `submitted` wins and the older ones are within-source duplicates. Portfolio
+  foreclosures list several houses in one address field and are split one row
+  per house. A third of addresses are a bare street with no city or ZIP; the
+  cross-source merge fills most from the firm that published the same house.
+- **RAS Crane LOOKS IP-BLOCKED AND IS NOT.** `requests` is reset mid-handshake
+  (WinError 10054) while curl works, because the IIS server only negotiates
+  static-RSA TLS 1.2 suites that Python's default context omits. A host-scoped
+  adapter adds `AES256-GCM-SHA384:AES128-GCM-SHA256` back, verification
+  unchanged. Then a disclaimer postback, then a Telerik RadGrid
+  `FireCommand:...;PageSize;N` postback returns all rows, asserted against the
+  grid's own "of N". Address form "MEMPHIS, TN, 38125" (comma before ZIP) used
+  to make the city "TN": `normalize._ZIP_TAIL_RE` now allows the comma (zero
+  change across the AL snapshots).
+- **Internet Postings**: ASP.NET terms checkbox (a bidding disclaimer, nothing
+  about automated access) accepted by two postbacks; the grid mixes AR and TN,
+  so a State + Search postback narrows it server-side rather than turning 258
+  Arkansas rows into rejects that would wreck the reject-rate alarm.
+- **Nationwide Posting**: `POST /Public/getAuctions` with `State=TN` returns
+  JSON, no token. A postponed date hides in `<span class="postponed">`.
+- **Anchor Posting**: wpDataTables with `serverSide:false`, every row in the
+  HTML. Its address puts TWO spaces before the ZIP, which `split_address_block`
+  reads as a line break, so that cell is whitespace-collapsed first.
+- **LOGS**: one Power BI report per state (TN key differs from AL). logs.com is
+  Cloudflare-challenged; HEADLESS Chromium never clears it, HEADED clears it by
+  itself in seconds. `--refresh-powerbi` does exactly that and writes
+  `_state/powerbi_embeds.json`. TN uses a bare "09/22/26 Cancelled" (no
+  "Until"); the regex now reads it, which also removed six false warnings on AL
+  rows that were already filtered as cancelled.
+- **Altisource is OFF**: the trustee search 302s to a login page with a captcha;
+  it needs a registered account, which is a decision for a human, not code.
+
+**A real gate bug the TN data exposed:** Smarty was only asked about rows
+missing a ZIP or county, and review only held rows missing those. A row with a
+ZIP and NO CITY skipped Smarty, passed review, and would have failed the
+deliverable's self-check (city required), turning the whole run into an exit 4.
+`smarty.needs_lookup` and `unverified_reason` now treat a missing city the same
+way.
+
+**Cost note:** Smarty runs before the merge, so it is billed for Better Choice
+rows the merge would have filled for free (193 billed, 55 resolved on day one).
+Misses are cached 30 days, so it does not recur daily. Running the merge first
+would cut it; not done because it reorders the core pipeline both states share.

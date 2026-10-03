@@ -1,0 +1,324 @@
+"""Remember every property ever seen, so a run only ships what is new.
+
+This pipeline runs every other day against sources that change slowly, so
+without a ledger the skip-trace file would re-list the same few hundred houses
+indefinitely and every one of them would be paid for again.
+
+**The key is the property, not the sale event and never the case number.**
+Eight publishers control their own numbering; any one of them renumbering would
+make all of their listings look new at once and trigger a flood of duplicate
+paid traces. The key is derived only from facts the property itself owns.
+
+That choice is what makes a postponement legible. A foreclosure sale moves
+constantly, and a moved sale is the same house with the same owner: the
+contact was already bought, so re-emitting buys nothing. It is recorded in
+``_updates.csv`` with its new date so the operator sees the change, and kept
+out of the skip-trace file.
+
+**A ledger's own failure mode is hiding something real, so it is built to be
+audited.** Every suppression is written to ``_suppressed.csv`` with its reason.
+An entry not seen for a long time reopens as new, because a house foreclosing
+again two years later genuinely is a fresh lead and a permanent memory would
+blind the operator to repeat distress. Writes are atomic and dated backups are
+kept, so a bad write is recoverable and re-emission can be forced.
+"""
+
+import json
+import logging
+import shutil
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from foreclosure_listings import normalize
+
+logger = logging.getLogger(__name__)
+
+# A property not seen for this long is treated as a new lead when it comes
+# back. Nine months comfortably clears a drawn-out foreclosure that keeps being
+# postponed, while still catching a genuine second event years later.
+EPISODE_GAP_DAYS = 270
+
+# An entry is only forgotten once its sale is long past AND it has not been
+# seen for months -- by which time the episode rule would re-emit it anyway.
+PRUNE_SALE_DAYS = 365
+PRUNE_UNSEEN_DAYS = 180
+
+KEEP_BACKUPS = 30
+
+NEW = "new"
+KNOWN = "known"
+RESCHEDULED = "rescheduled"
+REOPENED = "reopened"
+SECOND_EVENT = "second_event"
+
+
+@dataclass
+class Verdict:
+    kind: str
+    listing: object = None
+    reason: str = ""
+    previous_date: date | None = None
+
+
+@dataclass
+class LedgerStats:
+    new: int = 0
+    known: int = 0
+    rescheduled: int = 0
+    reopened: int = 0
+    second_events: int = 0
+    unverified_skipped: int = 0
+    entries: int = 0
+    suppressed: list = field(default_factory=list)
+    updates: list = field(default_factory=list)
+
+
+def _iso(value) -> str:
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value or "")
+
+
+def _parse(value):
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+class Ledger:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.entries = {}
+        if self.path.exists():
+            try:
+                self.entries = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                # Starting fresh would silently re-emit everything, which is
+                # expensive, so this is loud.
+                logger.error("LEDGER UNREADABLE (%s): %s -- every property will "
+                             "look new this run", self.path, exc)
+
+    @staticmethod
+    def key(listing) -> str:
+        return normalize.property_key(listing.street, listing.unit, listing.zip)
+
+    def classify(self, listing, *, today: date) -> Verdict:
+        """Decide what one listing is, without recording anything."""
+        entry = self.entries.get(self.key(listing))
+        if entry is None:
+            return Verdict(NEW, listing)
+
+        last_seen = _parse(entry.get("last_seen"))
+        if last_seen and (today - last_seen).days > EPISODE_GAP_DAYS:
+            return Verdict(
+                REOPENED, listing,
+                f"last seen {last_seen}, more than {EPISODE_GAP_DAYS} days ago",
+                last_seen,
+            )
+
+        previous = _parse(entry.get("latest_sale_date"))
+        if listing.sale_date and previous and listing.sale_date > previous:
+            return Verdict(
+                RESCHEDULED, listing,
+                f"the sale moved from {previous} to {listing.sale_date}; the "
+                f"owner has not changed, so the contact was already bought",
+                previous,
+            )
+
+        return Verdict(
+            KNOWN, listing,
+            f"first seen {entry.get('first_seen')}, emitted {entry.get('emitted_run')}",
+            previous,
+        )
+
+    def record(self, listing, verdict: Verdict, *, run_date: str) -> None:
+        """Commit one listing. Only ever called after its CSV is written."""
+        key = self.key(listing)
+        entry = self.entries.get(key)
+        if entry is None:
+            entry = {
+                "street": listing.street, "unit": listing.unit,
+                "city": listing.city, "state": listing.state, "zip": listing.zip,
+                "county": listing.county,
+                "first_seen": run_date, "emitted_run": run_date,
+                "latest_sale_date": _iso(listing.sale_date),
+                "sale_dates": [], "sources": [], "case_numbers": [], "episodes": [],
+            }
+            self.entries[key] = entry
+
+        if verdict.kind == REOPENED:
+            entry.setdefault("episodes", []).append({
+                "reopened_on": run_date,
+                "previous_last_seen": _iso(verdict.previous_date),
+            })
+            entry["emitted_run"] = run_date
+        elif verdict.kind == NEW:
+            entry["emitted_run"] = run_date
+
+        entry["last_seen"] = run_date
+        sale = _iso(listing.sale_date)
+        if sale:
+            previous = _parse(entry.get("latest_sale_date"))
+            if not previous or (listing.sale_date and listing.sale_date > previous):
+                entry["latest_sale_date"] = sale
+            if sale not in entry.setdefault("sale_dates", []):
+                entry["sale_dates"].append(sale)
+        for src in (listing.source or "").split(" / "):
+            if src and src not in entry.setdefault("sources", []):
+                entry["sources"].append(src)
+        for num in (listing.case_number or "").split("/"):
+            num = num.strip()
+            if num and num not in entry.setdefault("case_numbers", []):
+                entry["case_numbers"].append(num)
+
+    def prune(self, today: date) -> int:
+        dropped = []
+        for key, entry in self.entries.items():
+            sale = _parse(entry.get("latest_sale_date"))
+            seen = _parse(entry.get("last_seen"))
+            if (sale and seen
+                    and (today - sale).days > PRUNE_SALE_DAYS
+                    and (today - seen).days > PRUNE_UNSEEN_DAYS):
+                dropped.append(key)
+        for key in dropped:
+            del self.entries[key]
+        return len(dropped)
+
+    def save(self, run_date: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            backups = self.path.parent / "ledger_history"
+            backups.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(self.path, backups / f"ledger_{run_date}.json")
+                old = sorted(backups.glob("ledger_*.json"), reverse=True)[KEEP_BACKUPS:]
+                for f in old:
+                    f.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("could not back up the ledger: %s", exc)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.entries, indent=1, default=str), encoding="utf-8")
+        tmp.replace(self.path)
+
+
+def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
+          reemit_rescheduled: bool = False, unverified: dict = None) -> tuple:
+    """Split merged listings into what ships and what does not.
+
+    Returns ``(to_ship, stats)``. Nothing is recorded here -- the caller writes
+    the CSV first and commits afterwards, so an aborted run cannot leave
+    properties flagged as handled that were never sent anywhere.
+    """
+    unverified = unverified or {}
+    stats = LedgerStats()
+    to_ship, verdicts = [], []
+
+    # The ledger dedupes across runs; this dedupes WITHIN one. Two firms can
+    # publish the same house with different sale dates -- seen live: 4204 Burma
+    # Rd, one firm saying 10/15 and another 11/12, which is one postponement
+    # reported twice. They are distinct sale EVENTS so the merge rightly keeps
+    # them apart, but they are one owner and one phone call, and shipping both
+    # means paying to skip trace the same person twice in a single file.
+    # Listings arrive sorted by sale date, so the nearest auction wins.
+    shipped_this_run = {}
+
+    for listing in listings:
+        key = Ledger.key(listing)
+
+        first = shipped_this_run.get(key)
+        if first is not None:
+            stats.second_events += 1
+            stats.updates.append({
+                "Change": "a second sale date for a property already in this file",
+                "Street": listing.street, "City": listing.city, "Zip": listing.zip,
+                "County": listing.county, "Previous": first.sale_date,
+                "New Sale Date": listing.sale_date, "Sources": listing.source,
+                "Case Number": listing.case_number,
+            })
+            stats.suppressed.append({
+                "Property Key": key[:12], "Verdict": SECOND_EVENT,
+                "Street": listing.street, "City": listing.city, "Zip": listing.zip,
+                "Sale Date": listing.sale_date, "Sources": listing.source,
+                "Reason": (f"already shipped in this run with a sale date of "
+                           f"{first.sale_date} (from {first.source}); one owner, "
+                           f"one call"),
+            })
+            continue
+
+        reason = unverified.get(id(listing), "")
+        if reason:
+            # An address Smarty could not confirm is kept out of the ledger
+            # entirely, so the next run tries again rather than remembering a
+            # half-resolved property forever.
+            stats.unverified_skipped += 1
+            continue
+
+        verdict = ledger.classify(listing, today=today)
+        if verdict.kind in (NEW, REOPENED):
+            to_ship.append(listing)
+            shipped_this_run[key] = listing
+            verdicts.append((listing, verdict))
+            if verdict.kind == NEW:
+                stats.new += 1
+            else:
+                stats.reopened += 1
+                stats.updates.append(_update_row(listing, verdict, "reopened"))
+            continue
+
+        if verdict.kind == RESCHEDULED:
+            stats.rescheduled += 1
+            stats.updates.append(_update_row(listing, verdict, "sale date moved"))
+            verdicts.append((listing, verdict))
+            if reemit_rescheduled:
+                to_ship.append(listing)
+                shipped_this_run[key] = listing
+            else:
+                stats.suppressed.append(_suppressed_row(listing, verdict, key))
+            continue
+
+        stats.known += 1
+        verdicts.append((listing, verdict))
+        stats.suppressed.append(_suppressed_row(listing, verdict, key))
+
+    stats.entries = len(ledger.entries)
+    return to_ship, stats, verdicts
+
+
+def commit(ledger: Ledger, verdicts: list, *, run_date: str) -> None:
+    for listing, verdict in verdicts:
+        ledger.record(listing, verdict, run_date=run_date)
+
+
+def _suppressed_row(listing, verdict, key) -> dict:
+    return {
+        "Property Key": key[:12],
+        "Verdict": verdict.kind,
+        "Street": listing.street,
+        "City": listing.city,
+        "Zip": listing.zip,
+        "Sale Date": listing.sale_date,
+        "Sources": listing.source,
+        "Reason": verdict.reason,
+    }
+
+
+def _update_row(listing, verdict, kind) -> dict:
+    return {
+        "Change": kind,
+        "Street": listing.street,
+        "City": listing.city,
+        "Zip": listing.zip,
+        "County": listing.county,
+        "Previous": verdict.previous_date,
+        "New Sale Date": listing.sale_date,
+        "Sources": listing.source,
+        "Case Number": listing.case_number,
+    }
+
+
+def default_path() -> Path:
+    from foreclosure_listings import writers
+
+    return writers.STATE_ROOT / "ledger.json"

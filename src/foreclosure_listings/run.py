@@ -1,0 +1,663 @@
+"""Run the foreclosure listing pull. Local, manual, one state at a time.
+
+    python src/foreclosure_listings/run.py --doctor
+    python src/foreclosure_listings/run.py --state AL
+    python src/foreclosure_listings/run.py --state AL --sources halliday_watkins
+    python src/foreclosure_listings/run.py --state AL --replay 2026-09-22
+
+Exit codes
+    0  every enabled source ran and produced data
+    1  a source failed or came back empty; partial output was still written
+    2  misconfiguration caught before any work
+    3  blocked by anti-bot or egress -- no retry fixes this
+    4  integrity failure; do not trust the output file
+
+Precedence is 2 > 4 > 3 > 1 > 0. Integrity outranks blocked because a wrong
+CSV is more dangerous than a missing one: a blocked source is visibly absent,
+a corrupted file gets skip traced.
+
+The doctrine this file is built around, learned the expensive way elsewhere in
+this repo: **a source that returns nothing has failed.** There is deliberately
+no inference that a page which loaded must therefore have been read. The TN
+scrape reported thirteen consecutive dead runs as healthy over nineteen days
+on exactly that reasoning.
+"""
+
+import argparse
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+
+# Run as a script from the repo root: put src/ on the path the way every other
+# entry point in this project does.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config  # noqa: E402
+from foreclosure_listings import (  # noqa: E402
+    dedupe,
+    ledger as ledger_mod,
+    normalize,
+    registry,
+    smarty as smarty_mod,
+    snapshots,
+    transports,
+    writers,
+)
+from foreclosure_listings.models import (  # noqa: E402
+    FetchContext,
+    ParseContext,
+    RunResult,
+    SourceBlocked,
+    SourceFetchError,
+    SourceResult,
+)
+
+logger = logging.getLogger("foreclosure_listings")
+
+DEFAULT_LEAD_DAYS = 7
+
+# A source whose rows fail to parse this often has almost certainly changed
+# shape in a way the header diff did not catch.
+MAX_REJECT_RATE = 0.15
+
+# Rolling floor, against the trailing median of recent successful runs. A
+# static floor catches a collapse; this catches slow decay -- a county quietly
+# dropping out of a 299-row pull.
+ROLLING_WARN = 0.60
+ROLLING_FAIL = 0.35
+ROLLING_MIN_HISTORY = 3
+
+
+def _setup_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s  %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+# ── integrity ──────────────────────────────────────────────────────────
+
+
+def _assess(spec, outcome, history) -> tuple:
+    """Judge one source's parse. Returns ``(status, detail, warnings, integrity)``.
+
+    ``integrity`` failures are a different class from source failures: they
+    mean the pipeline's own bookkeeping did not add up, so the output file is
+    suspect rather than merely incomplete.
+    """
+    warnings, integrity = list(outcome.notes), []
+
+    # A shape failure stops the parser before it builds anything, on purpose:
+    # once the table has moved, every value read out of it is suspect. So the
+    # accounting identity cannot balance and is not meaningful here -- checking
+    # it anyway reports a bookkeeping fault on top of the real, better-stated
+    # reason, and escalates the exit code from "a source failed" to "do not
+    # trust the output".
+    if outcome.shape_errors:
+        return "failed", "; ".join(outcome.shape_errors), warnings, integrity
+
+    if not outcome.balanced:
+        integrity.append(
+            f"{spec.key}: row accounting did not balance -- saw {outcome.rows_seen}, "
+            f"accounted for {len(outcome.listings)} kept + {len(outcome.rejects)} rejected "
+            f"+ {len(outcome.filtered)} filtered. A row went missing."
+        )
+
+    # Zero rows from the source is a failure. Zero rows *surviving the date
+    # window* is not -- that is a legitimately quiet fortnight, and the
+    # filtered file proves the source was read.
+    if outcome.rows_seen == 0:
+        return "empty", "source returned no rows at all", warnings, integrity
+
+    if outcome.declared_total is not None:
+        collected = outcome.rows_seen
+        if collected < outcome.declared_total:
+            return "failed", (
+                f"the site declared {outcome.declared_total} rows but only "
+                f"{collected} were collected -- pagination stopped early"
+            ), warnings, integrity
+
+    # The reject rate is a shape alarm: it asks "has this table changed under
+    # us". A duplicate the source itself published twice is not that. LOGS
+    # publishes one row per scheduling event, so a postponed sale legitimately
+    # appears as both its old record and its new one, and counting those as
+    # parse failures put a healthy source 25% over the ceiling.
+    unreadable = [r for r in outcome.rejects if r.reason_code != "DUP_WITHIN_SOURCE"]
+    collapsed = len(outcome.rejects) - len(unreadable)
+    if collapsed:
+        warnings.append(f"{collapsed} duplicate row(s) collapsed within the source")
+
+    if outcome.rows_seen:
+        rate = len(unreadable) / outcome.rows_seen
+        if rate > MAX_REJECT_RATE:
+            return "failed", (
+                f"{len(unreadable)} of {outcome.rows_seen} rows ({rate:.0%}) "
+                f"failed to parse, over the {MAX_REJECT_RATE:.0%} ceiling"
+            ), warnings, integrity
+
+    if spec.calibrated and outcome.rows_seen < spec.expected_min_rows:
+        return "failed", (
+            f"{outcome.rows_seen} rows is under the floor of "
+            f"{spec.expected_min_rows}"
+        ), warnings, integrity
+
+    if spec.expected_max_rows and outcome.rows_seen > spec.expected_max_rows:
+        warnings.append(
+            f"{outcome.rows_seen} rows is over the expected ceiling of "
+            f"{spec.expected_max_rows} -- check the state filter still applies"
+        )
+
+    if len(history) >= ROLLING_MIN_HISTORY:
+        median = sorted(history)[len(history) // 2]
+        if median:
+            ratio = outcome.rows_seen / median
+            if ratio < ROLLING_FAIL:
+                return "failed", (
+                    f"{outcome.rows_seen} rows is {ratio:.0%} of the recent "
+                    f"median of {median} -- the source is decaying or broken"
+                ), warnings, integrity
+            if ratio < ROLLING_WARN:
+                warnings.append(
+                    f"{outcome.rows_seen} rows is {ratio:.0%} of the recent "
+                    f"median of {median}"
+                )
+
+    if not spec.calibrated:
+        warnings.append("row-count floor not yet calibrated (needs three clean runs)")
+
+    return "ok", "", warnings, integrity
+
+
+# ── one source ─────────────────────────────────────────────────────────
+
+
+def _run_source(spec, ctx, out_dir, *, replay: str = "", dry_run: bool = False):
+    """Fetch (or replay), parse, judge, write. Never raises for a site problem."""
+    result = SourceResult(key=spec.key, name=spec.name)
+    started = time.monotonic()
+
+    try:
+        adapter = registry.load_adapter(spec)
+    except Exception as exc:
+        result.status = "failed"
+        result.detail = f"adapter would not import: {type(exc).__name__}: {exc}"
+        result.seconds = time.monotonic() - started
+        return result, None, []
+
+    try:
+        if replay:
+            docs = snapshots.load_run(
+                writers.SNAPSHOT_ROOT, spec.state, spec.key, replay
+            )
+            if not docs:
+                result.status = "failed"
+                result.detail = f"no snapshots saved for {replay}"
+                result.seconds = time.monotonic() - started
+                return result, None, []
+            logger.info("%s: replaying %d saved document(s) from %s",
+                        spec.key, len(docs), replay)
+        else:
+            docs = adapter.fetch(ctx)
+            for doc in docs:
+                snapshots.write(doc, writers.SNAPSHOT_ROOT, spec.state, ctx.run_date)
+            snapshots.write_manifest(
+                docs, writers.SNAPSHOT_ROOT, spec.state, spec.key, ctx.run_date
+            )
+            snapshots.prune(writers.SNAPSHOT_ROOT, spec.state, spec.key)
+    except SourceBlocked as exc:
+        result.status = "blocked"
+        result.detail = str(exc)
+        result.seconds = time.monotonic() - started
+        return result, None, []
+    except SourceFetchError as exc:
+        result.status = "failed"
+        result.detail = str(exc)
+        result.seconds = time.monotonic() - started
+        return result, None, []
+    except Exception as exc:
+        logger.exception("%s: unexpected error in fetch()", spec.key)
+        result.status = "failed"
+        result.detail = f"unexpected {type(exc).__name__} in fetch(): {exc}"
+        result.seconds = time.monotonic() - started
+        return result, None, []
+
+    # parse() is contractually not allowed to raise, so a raise here is an
+    # adapter bug and is reported as one rather than swallowed as a site issue.
+    pctx = ParseContext(state=ctx.state, run_date=ctx.run_date,
+                        window_start=ctx.window_start)
+    try:
+        outcome = adapter.parse(docs, pctx)
+    except Exception as exc:
+        logger.exception("%s: parse() raised, which it must not", spec.key)
+        result.status = "failed"
+        result.detail = f"parse() raised {type(exc).__name__}: {exc}"
+        result.seconds = time.monotonic() - started
+        return result, None, []
+
+    history = writers.read_run_log(spec.state, spec.key)
+    status, detail, warnings, integrity = _assess(spec, outcome, history)
+
+    result.status = status
+    result.detail = detail
+    result.warnings = warnings
+    result.rows_seen = outcome.rows_seen
+    result.listings = len(outcome.listings)
+    result.rejects = len(outcome.rejects)
+    result.filtered = len(outcome.filtered)
+    result.seconds = time.monotonic() - started
+
+    if not dry_run:
+        path = writers.write_source_csv(outcome.listings, out_dir, spec.key)
+        result.csv_path = str(path)
+
+    return result, outcome, integrity
+
+
+# ── the deliverable ────────────────────────────────────────────────────
+
+
+def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
+                       reemit_rescheduled=False, verify_all=False):
+    """Smarty -> merge -> ledger -> the skip-trace CSV.
+
+    Order matters and is deliberate. Smarty runs after the per-source date
+    filter so nothing is paid for that was never going to ship, and before the
+    merge because the merge key needs a ZIP that three of the six sources do
+    not publish. The ledger runs last, and is committed only once the file is
+    on disk and has passed its own read-back.
+    """
+    trust = {s.key: s.trust for s in specs}
+    common = {s.key: s.common_url for s in specs}
+
+    cache = smarty_mod.SmartyCache(smarty_mod.default_cache_path())
+    stats = smarty_mod.resolve(kept, cache=cache, state=state,
+                               only_incomplete=not verify_all)
+    if stats.skipped_no_credentials:
+        logger.warning("%s", stats.notes[0] if stats.notes else "Smarty not configured")
+    else:
+        logger.info("smarty: %d billed, %d from cache, %d already complete, "
+                    "%d resolved, %d unverified",
+                    stats.attempted, stats.cached, stats.already_complete,
+                    stats.resolved, stats.unverified)
+
+    # Standardize every street that ships, whatever path it took to get here.
+    # Smarty already returns the USPS delivery line, so for a verified row this
+    # is a no-op; for a row the gate or a Smarty miss left alone it is the only
+    # thing standing between the deliverable and eight publishers' house
+    # styles. It runs BEFORE the merge so the richest-wins comparison is made
+    # between equivalent spellings, and it cannot move a ledger key because
+    # normalize_street collapses the same variants (asserted in the tests).
+    restyled = 0
+    for listing in kept:
+        fixed = normalize.standardize_street(listing.street)
+        if fixed and fixed != listing.street:
+            listing.street = fixed
+            restyled += 1
+    logger.info("standardized %d of %d street lines", restyled, len(kept))
+
+    merged, merge_map = dedupe.merge(kept, trust)
+    logger.info("merge: %d listings -> %d properties (%d groups merged)",
+                len(kept), len(merged), len(merge_map))
+
+    # Anything Smarty could not stand behind is held back with its reason and
+    # kept out of the ledger, so the next run tries it again.
+    review_rows, unverified = [], {}
+    for listing in merged:
+        reason = smarty_mod.unverified_reason(listing)
+        if not reason:
+            continue
+        unverified[id(listing)] = reason
+        review_rows.append({
+            "Source": listing.source, "Case Number": listing.case_number,
+            "Sale Date": listing.sale_date, "County": listing.county,
+            "Street": listing.street, "Unit": listing.unit, "City": listing.city,
+            "State": listing.state, "Zip": listing.zip, "Reason": reason,
+        })
+
+    book = ledger_mod.Ledger(ledger_mod.default_path())
+    to_ship, lstats, verdicts = ledger_mod.apply(
+        book, merged, today=today, run_date=run_date,
+        reemit_rescheduled=reemit_rescheduled, unverified=unverified,
+    )
+
+    path = writers.write_skiptrace_csv(to_ship, out_dir, state, run_date, common)
+
+    # Only now, with the file written and read back clean, is anything recorded
+    # as handled.
+    ledger_mod.commit(book, verdicts, run_date=run_date)
+    book.prune(today)
+    book.save(run_date)
+
+    writers.write_needs_review(review_rows, out_dir)
+    writers.write_suppressed(lstats.suppressed, out_dir)
+    writers.write_updates(lstats.updates, out_dir)
+    writers.write_merge_map(merge_map, out_dir)
+
+    result.deliverable = {
+        "skiptrace_csv": str(path),
+        "listings_in": len(kept),
+        "properties": len(merged),
+        "merged_groups": len(merge_map),
+        "new": lstats.new,
+        "reopened": lstats.reopened,
+        "known": lstats.known,
+        "rescheduled": lstats.rescheduled,
+        "second_events": lstats.second_events,
+        "needs_review": len(review_rows),
+        "shipped": len(to_ship),
+        "ledger_entries": len(book.entries),
+        "smarty": {"resolved": stats.resolved, "cached": stats.cached,
+                   "billed": stats.attempted,
+                   "already_complete": stats.already_complete,
+                   "unverified": stats.unverified,
+                   "no_credentials": stats.skipped_no_credentials,
+                   "notes": stats.notes},
+    }
+    for sr in result.sources:
+        sr.new_listings = sum(1 for l in to_ship if sr.key in (l.source or ""))
+    return path
+
+
+# ── the run ────────────────────────────────────────────────────────────
+
+
+def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
+        dry_run: bool = False, replay: str = "", use_proxy: bool = False,
+        max_pages: int = 50, reemit_rescheduled: bool = False,
+        verify_all: bool = False) -> RunResult:
+    run_date = replay or config.run_date()
+    today = datetime.strptime(config.run_date(), "%Y-%m-%d").date()
+    window_start = today + timedelta(days=lead_days)
+
+    result = RunResult(state=state.upper(), run_date=run_date,
+                       started=datetime.now().isoformat(timespec="seconds"))
+
+    try:
+        specs = registry.select(registry.load_state_pack(state), sources)
+    except ValueError as exc:
+        result.config_error = str(exc)
+        result.finished = datetime.now().isoformat(timespec="seconds")
+        return result
+
+    active = [s for s in specs if s.enabled]
+    if not active:
+        result.config_error = (
+            "no enabled sources selected -- "
+            + "; ".join(f"{s.key}: {s.blocked_reason or 'disabled'}" for s in specs)
+        )
+        result.finished = datetime.now().isoformat(timespec="seconds")
+        return result
+
+    proxy_url = ""
+    if use_proxy:
+        from proxy_resolver import describe, resolve_proxy_url
+        proxy_url = resolve_proxy_url(f"{state.lower()}{run_date.replace('-', '')}") or ""
+        logger.info("egress: %s", describe())
+
+    ctx = FetchContext(
+        state=state.upper(), run_date=run_date, window_start=window_start,
+        snapshot_dir=writers.SNAPSHOT_ROOT,
+        http=transports.HttpTransport(proxy_url=proxy_url),
+        scrapfly=None, playwright=None, max_pages=max_pages, logger=logger,
+    )
+    if config.SCRAPFLY_KEY:
+        try:
+            ctx.scrapfly = transports.ScrapflyTransport()
+        except Exception as exc:
+            logger.warning("scrapfly escalation unavailable: %s", exc)
+
+    if any(s.transport == "playwright" for s in active):
+        ctx.playwright = transports.PlaywrightTransport(proxy_url=proxy_url)
+
+    out_dir = writers.run_dir(state, run_date)
+    if not dry_run:
+        out_dir = writers.prepare_run_dir(state, run_date, [s.key for s in specs])
+    result.out_dir = str(out_dir)
+
+    logger.info("%s: %d source(s), sales on or after %s (lead %d days)",
+                writers.state_name(state), len(active), window_start, lead_days)
+
+    all_rejects, all_filtered, kept = [], [], []
+
+    for spec in specs:
+        if not spec.enabled:
+            result.sources.append(SourceResult(
+                key=spec.key, name=spec.name, status="skipped",
+                detail=spec.blocked_reason or "disabled",
+            ))
+            continue
+
+        logger.info("-> %s", spec.name)
+        sr, outcome, integrity = _run_source(
+            spec, ctx, out_dir, replay=replay, dry_run=dry_run
+        )
+        result.sources.append(sr)
+        result.integrity_errors.extend(integrity)
+        if outcome is not None:
+            all_rejects.extend(outcome.rejects)
+            all_filtered.extend(outcome.filtered)
+            # A failed source's rows never reach the deliverable OR the ledger,
+            # so they are re-offered next run rather than being remembered as
+            # handled. Same discipline as ftm_runner's _revert_seen.
+            if sr.status == "ok":
+                kept.extend(outcome.listings)
+
+        level = logging.INFO if sr.ok else logging.ERROR
+        logger.log(level, "   %s: %s  %d rows -> %d kept, %d rejected, %d filtered  %s",
+                   spec.key, sr.status.upper(), sr.rows_seen, sr.listings,
+                   sr.rejects, sr.filtered, sr.detail)
+
+    result.finished = datetime.now().isoformat(timespec="seconds")
+
+    if dry_run:
+        return result
+
+    # An incomplete run says so in the folder name, so a partial pull is
+    # obvious in a file browser without opening anything.
+    if not result.complete:
+        final = writers.run_dir(state, run_date, complete=False)
+        try:
+            if out_dir.exists() and not final.exists():
+                out_dir.rename(final)   # prepare_run_dir guarantees final is free
+                out_dir = final
+                result.out_dir = str(final)
+        except OSError as exc:
+            logger.warning("could not mark the run folder incomplete: %s", exc)
+
+    try:
+        _build_deliverable(result, kept, specs, out_dir, state=state.upper(),
+                           run_date=run_date, today=today,
+                           reemit_rescheduled=reemit_rescheduled,
+                           verify_all=verify_all)
+    except writers.SkipTraceCheckFailed as exc:
+        result.integrity_errors.append(str(exc))
+    except Exception as exc:
+        logger.exception("building the skip-trace file failed")
+        result.integrity_errors.append(f"skip-trace build failed: {exc}")
+
+    writers.write_rejects(all_rejects, out_dir)
+    writers.write_filtered(all_filtered, out_dir, window_start)
+    writers.write_manifest(result, out_dir)
+    writers.write_summary(result, out_dir, lead_days=lead_days, window_start=window_start)
+    writers.append_runs_index(result)
+    writers.append_run_log(result)
+    return result
+
+
+# ── doctor ─────────────────────────────────────────────────────────────
+
+
+def doctor(state: str = "") -> int:
+    """Check wiring without scraping anything."""
+    print("foreclosure_listings doctor")
+    print("=" * 62)
+    problems = []
+
+    states = registry.available_states()
+    print(f"state packs        : {', '.join(states) or 'NONE'}")
+    if not states:
+        problems.append("no state packs found under states/")
+
+    for code in ([state.upper()] if state else states):
+        try:
+            specs = registry.load_state_pack(code)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        on = [s for s in specs if s.enabled]
+        print(f"\n{writers.state_name(code)} ({code}): {len(on)} of {len(specs)} sources enabled")
+        for s in specs:
+            if not s.enabled:
+                print(f"  -  {s.key:22s} off  -- {s.blocked_reason}")
+                continue
+            try:
+                registry.load_adapter(s)
+            except Exception as exc:
+                print(f"  X  {s.key:22s} adapter error: {exc}")
+                problems.append(f"{code}/{s.key}: {exc}")
+                continue
+            floor = s.expected_min_rows if s.calibrated else "uncalibrated"
+            print(f"  ok {s.key:22s} {s.transport:10s} floor={floor}")
+
+    print("\ncredentials")
+    creds = [
+        ("SMARTY_AUTH_ID", config.SMARTY_AUTH_ID, "ZIP and county completion"),
+        ("SMARTY_AUTH_TOKEN", config.SMARTY_AUTH_TOKEN, ""),
+        ("SCRAPFLY_KEY", config.SCRAPFLY_KEY, "escalation for gated sources"),
+        ("CAPTCHA_API_KEY", config.CAPTCHA_API_KEY, "public notice portal, if gated"),
+        ("ANTHROPIC_API_KEY", os.getenv("ANTHROPIC_API_KEY", ""), "free-text notice parsing"),
+    ]
+    for name, value, why in creds:
+        mark = "ok" if value else "--"
+        note = f"  ({why})" if why else ""
+        print(f"  {mark} {name}{note}")
+
+    print("\npaths")
+    print(f"  output   : {writers.ROOT}")
+    print(f"  snapshots: {writers.SNAPSHOT_ROOT}")
+    print(f"  state    : {config.STATE_DIR}")
+
+    try:
+        import requests  # noqa: F401
+        from bs4 import BeautifulSoup  # noqa: F401
+        print("\ndependencies       : requests ok, beautifulsoup4 ok")
+    except ImportError as exc:
+        problems.append(f"missing dependency: {exc}")
+        print(f"\ndependencies       : MISSING -- {exc}")
+
+    print("=" * 62)
+    if problems:
+        print(f"{len(problems)} problem(s):")
+        for p in problems:
+            print(f"  ! {p}")
+        return 2
+    print("no problems found")
+    return 0
+
+
+def refresh_powerbi(state: str, sources: str = "") -> int:
+    """Re-read the cached Power BI key for every source that has one."""
+    try:
+        specs = registry.select(registry.load_state_pack(state), sources)
+    except ValueError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+    run_date = config.run_date()
+    done = 0
+    for spec in specs:
+        if not spec.enabled:
+            continue
+        mod = registry.load_adapter(spec)
+        refresh = getattr(mod, "refresh_embed", None)
+        if refresh is None:
+            continue
+        try:
+            key = refresh(run_date)
+        except Exception as exc:
+            print(f"{spec.key}: FAILED -- {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(f"{spec.key}: cached key {key} ({run_date})")
+        done += 1
+    if not done:
+        print(f"no source in {state.upper()} reads a Power BI report", file=sys.stderr)
+        return 2
+    return 0
+
+
+# ── CLI ────────────────────────────────────────────────────────────────
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="foreclosure_listings",
+        description="Pull foreclosure sale listings for one state.",
+    )
+    p.add_argument("--state", default="AL", help="two-letter state code (default AL)")
+    p.add_argument("--sources", default="",
+                   help="comma-separated source keys; default is every enabled source")
+    p.add_argument("--lead-days", type=int, default=DEFAULT_LEAD_DAYS,
+                   help=f"keep sales at least this many days out (default {DEFAULT_LEAD_DAYS})")
+    p.add_argument("--replay", default="",
+                   help="re-parse a previous run's saved snapshots, e.g. 2026-09-22")
+    p.add_argument("--dry-run", action="store_true",
+                   help="fetch and parse, print the summary, write no CSVs")
+    p.add_argument("--proxy", action="store_true",
+                   help="route fetches through the configured proxy")
+    p.add_argument("--max-pages", type=int, default=50,
+                   help="runaway guard on pagination loops (default 50)")
+    p.add_argument("--reemit-rescheduled", action="store_true",
+                   help="also ship properties whose sale date has moved "
+                        "(off by default: the owner has not changed, so the "
+                        "contact was already bought)")
+    p.add_argument("--verify-all", action="store_true",
+                   help="send every row to Smarty, not just those missing a ZIP "
+                        "or county; costs credits but adds the county cross-check")
+    p.add_argument("--refresh-powerbi", action="store_true",
+                   help="open a visible browser to re-read each Power BI report key "
+                        "for --state (needed when logs.com's Cloudflare challenge "
+                        "blocks the page and the cached key has gone stale)")
+    p.add_argument("--doctor", action="store_true", help="check wiring, scrape nothing")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    _setup_logging(args.verbose)
+
+    if args.doctor:
+        return doctor(args.state)
+
+    if args.refresh_powerbi:
+        return refresh_powerbi(args.state, args.sources)
+
+    if args.lead_days < 0:
+        print("--lead-days cannot be negative", file=sys.stderr)
+        return 2
+
+    result = run(
+        args.state, sources=args.sources, lead_days=args.lead_days,
+        dry_run=args.dry_run, replay=args.replay, use_proxy=args.proxy,
+        max_pages=args.max_pages, reemit_rescheduled=args.reemit_rescheduled,
+        verify_all=args.verify_all,
+    )
+
+    if result.config_error:
+        print(f"\nconfiguration error: {result.config_error}", file=sys.stderr)
+        return result.exit_code()
+
+    today = datetime.strptime(config.run_date(), "%Y-%m-%d").date()
+    print()
+    print(writers.summary_text(
+        result, lead_days=args.lead_days,
+        window_start=today + timedelta(days=args.lead_days),
+    ))
+    return result.exit_code()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

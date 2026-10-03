@@ -32,8 +32,13 @@ def _build_client(auth_id: str, auth_token: str):
     return ClientBuilder(credentials).build_us_street_api_client()
 
 
-def _build_lastline(notice: NoticeData) -> str:
-    """Build a 'city, state zip' lastline string from notice fields."""
+def _build_lastline(notice: NoticeData, default_lastline: str = "TN") -> str:
+    """Build a 'city, state zip' lastline string from notice fields.
+
+    ``default_lastline`` is the fallback when the notice carries no city, state
+    or ZIP at all. It defaults to TN so every existing caller is unchanged; a
+    pipeline working another state passes its own.
+    """
     parts = []
     if notice.city:
         parts.append(notice.city)
@@ -42,13 +47,17 @@ def _build_lastline(notice: NoticeData) -> str:
     lastline = ", ".join(parts)
     if notice.zip:
         lastline += " " + notice.zip if lastline else notice.zip
-    return lastline or "TN"
+    return lastline or default_lastline
 
 
 def standardize_addresses(
     notices: list[NoticeData],
     auth_id: str,
     auth_token: str,
+    *,
+    expected_state: str | None = "TN",
+    default_lastline: str = "TN",
+    fill_county: bool = False,
 ) -> list[NoticeData]:
     """Standardize addresses in-place via Smarty US Street API.
 
@@ -93,7 +102,7 @@ def standardize_addresses(
         for orig_idx, notice in batch_slice:
             lookup = StreetLookup()
             lookup.street = notice.address
-            lookup.lastline = _build_lastline(notice)
+            lookup.lastline = _build_lastline(notice, default_lastline)
             lookup.candidates = 1
             lookup.match = MatchType.INVALID
             lookup.input_id = str(orig_idx)
@@ -125,8 +134,12 @@ def standardize_addresses(
             metadata = candidate.metadata
             analysis = candidate.analysis
 
-            # Safety: reject non-TN results (bad match on out-of-state address)
-            if components and components.state_abbreviation and components.state_abbreviation != "TN":
+            # Safety: reject results outside the state we expect, which is how
+            # a bad match on an out-of-state address shows up. Defaults to TN so
+            # existing callers behave identically; pass expected_state=None to
+            # accept whatever Smarty returns.
+            if (expected_state and components and components.state_abbreviation
+                    and components.state_abbreviation != expected_state):
                 logger.warning(
                     "Smarty returned %s for '%s' -- keeping original",
                     components.state_abbreviation,
@@ -158,6 +171,14 @@ def standardize_addresses(
                     notice.longitude = str(metadata.longitude)
                 if metadata.rdi:
                     notice.rdi = metadata.rdi
+
+
+            # Smarty knows the county; it is the only free source of it here.
+            # Opt-in so a caller that uses `county` for something else (the TN
+            # scraper stores the SEARCH county there) is never overwritten.
+            if fill_county and metadata and getattr(metadata, "county_name", ""):
+                if hasattr(notice, "county"):
+                    notice.county = metadata.county_name
 
             # Populate analysis fields
             if analysis:
@@ -218,6 +239,10 @@ def retry_with_geocoded_city(
     notices: list[NoticeData],
     auth_id: str,
     auth_token: str,
+    *,
+    expected_state: str | None = "TN",
+    default_lastline: str = "TN",
+    fill_county: bool = False,
 ) -> None:
     """Retry Smarty for failed lookups using reverse-geocoded city/ZIP.
 
@@ -287,7 +312,7 @@ def retry_with_geocoded_city(
         for orig_idx, notice in batch_slice:
             lookup = StreetLookup()
             lookup.street = notice.address
-            lookup.lastline = _build_lastline(notice)
+            lookup.lastline = _build_lastline(notice, default_lastline)
             lookup.candidates = 1
             lookup.match = MatchType.INVALID
             lookup.input_id = str(orig_idx)
@@ -318,7 +343,8 @@ def retry_with_geocoded_city(
             metadata = candidate.metadata
             analysis = candidate.analysis
 
-            if components and components.state_abbreviation and components.state_abbreviation != "TN":
+            if (expected_state and components and components.state_abbreviation
+                    and components.state_abbreviation != expected_state):
                 failed += 1
                 continue
 
