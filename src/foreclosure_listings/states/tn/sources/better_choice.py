@@ -35,7 +35,7 @@ are counted per house, so the accounting identity still holds.
 
 **A third of the addresses are a bare street** ("100 EXAMPLE DR") with no
 city or ZIP. The county is always present, which is what Smarty needs to
-resolve them; without Smarty those rows are held in ``_needs_review.csv``.
+resolve them; without Smarty those rows ship flagged REVIEW ADDRESS.
 """
 
 import json

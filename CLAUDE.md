@@ -1811,3 +1811,23 @@ way.
 rows the merge would have filled for free (193 billed, 55 resolved on day one).
 Misses are cached 30 days, so it does not recur daily. Running the merge first
 would cut it; not done because it reorders the core pipeline both states share.
+
+## Foreclosure Listings: Massachusetts + the all-states SkipTrace folder (2026-10-13)
+
+Third state pack, `states/ma/`: ServiceLink, Brock & Scott and LOGS Legal, all
+through the shared `firms/` classes. First live run 142 new properties, exit 0,
+no Smarty spend. LOGS's MA report is a DIFFERENT dataset from AL/TN (entity
+`web Sales Report ME`, typed `SALE_DATE` is the current date not the original,
+`CASE_FILE_NUMB`, no bid or `SALE_RESULTS`), handled by the
+`LogsLegalSalesReport` subclass; the base class now reads through `_read()` so
+a variant overrides columns rather than copying the parser. Verified the
+refactor by re-parsing all 110 saved AL/TN source-days: byte-identical.
+`normalize` gained "massachusetts" and accepts "Unit No. 9".
+
+Every state run also appends its newly shipped rows to
+`output/foreclosure_listings/SkipTrace/All_States_Foreclosure_Skiptrace_<mm-dd-yyyy>.csv`,
+with flagged rows split into `Need_review_<mm-dd-yyyy>.csv`: the six columns with
+a clean Notes plus `Review Reason` as a seventh column (Fardeen, 2026-10-13: the
+reason must not sit inside Notes there). Only this run's shipped rows are added, keyed by street + ZIP +
+state across BOTH files, so a re-run never duplicates and never overwrites the
+operator's fixes in the review file. Written before the ledger commit.

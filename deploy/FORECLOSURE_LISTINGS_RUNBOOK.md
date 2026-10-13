@@ -3,7 +3,7 @@
 Pull foreclosure sale listings for a state from every firm that publishes them,
 and produce one skip-trace-ready CSV of properties never seen before.
 
-Alabama and Tennessee are live. The pipeline is state-agnostic; adding a state
+Alabama, Tennessee and Massachusetts are live. The pipeline is state-agnostic; adding a state
 is adding a folder under `src/foreclosure_listings/states/`.
 
 ## The one thing to understand first
@@ -24,11 +24,21 @@ what happened.
 .\.venv\Scripts\python.exe src/foreclosure_listings/run.py --doctor
 .\.venv\Scripts\python.exe src/foreclosure_listings/run.py --state AL
 .\.venv\Scripts\python.exe src/foreclosure_listings/run.py --state TN
+.\.venv\Scripts\python.exe src/foreclosure_listings/run.py --state MA
+.\.venv\Scripts\python.exe src/foreclosure_listings/run.py --state AL,TN   # both, one after the other
+.\.venv\Scripts\python.exe src/foreclosure_listings/run.py --state all     # every state
 ```
+
+Running both states gives one summary per state and a final `AL: exit 0  TN: exit 0` line;
+the overall exit code is the most serious of the two.
+
+**Running twice on the same day is safe.** The second run adds any new properties to
+that day's skip-trace file and keeps everything already in it, so there is always one
+file per state per day. Upload it once the day's last run has finished.
 
 | Flag | What it does |
 |---|---|
-| `--state AL` | which state pack to run (default AL) |
+| `--state AL` | which state to run (default AL). Both: `--state AL,TN`, `--state AL --state TN` or `--state all` |
 | `--sources a,b` | only these sources; default is every enabled one |
 | `--lead-days 7` | keep sales at least this many days out, no end date |
 | `--dry-run` | fetch and parse, print the summary, write no CSVs |
@@ -58,13 +68,17 @@ blocked source is visibly absent, a corrupted CSV gets skip traced.
 ```
 output/foreclosure_listings/
   _state/                       ledger, Smarty cache, snapshots -- survives runs
+  SkipTrace/                    every state's new rows for the day, one place
+    All_States_Foreclosure_Skiptrace_<mm-dd-yyyy>.csv   upload this
+    Need_review_<mm-dd-yyyy>.csv                        fix the address, then add to the file above
   Alabama/                      (Tennessee/ has the same layout)
     runs_index.csv              one line per run, ever
     Alabama New Listings <date>/
       _SUMMARY.txt              read this first
-      alabama_skiptrace_<date>.csv    THE DELIVERABLE -- new properties only
+      alabama_skiptrace_<date>.csv    THE DELIVERABLE -- new properties only;
+                                rows whose address needs a look come FIRST,
+                                Notes starting "REVIEW ADDRESS (<reason>)"
       <source>.csv              the full current pull, per source
-      _needs_review.csv         read fine, missing a ZIP or county
       _rejects.csv              could not be read, with the reason
       _filtered.csv             read fine, deliberately not shipped (too soon, cancelled)
       _updates.csv              known properties whose sale date moved
@@ -162,7 +176,7 @@ None are required to run. All are optional and degrade rather than fail.
 
 | Variable | Effect if missing |
 |---|---|
-| `SMARTY_AUTH_ID` / `SMARTY_AUTH_TOKEN` | rows whose source publishes no ZIP or county are held in `_needs_review.csv` instead of shipping. Today that is Halliday's ~48 rows |
+| `SMARTY_AUTH_ID` / `SMARTY_AUTH_TOKEN` | rows whose source publishes no ZIP or county ship flagged `REVIEW ADDRESS` at the top of the file. Today that is Halliday's ~48 rows |
 | `SCRAPFLY_KEY` | no escalation lane if an HTTP source starts being gated |
 | `SIFTSTACK_PROXY_URL` | `--proxy` does nothing |
 
@@ -233,3 +247,51 @@ under a single observation so it only catches a collapse. After three clean
 runs, tighten it and update the `notes` field with the date. The rolling check
 against the trailing median of recent runs starts working on its own once the
 run log has three entries.
+
+## Rows that need an address check ship flagged (2026-10-12)
+
+A row Smarty cannot stand behind (no ZIP, no city, not deliverable, or a county
+mismatch) used to be held out of the file in `_needs_review.csv`. It now ships:
+it leads the skip-trace file with `REVIEW ADDRESS (<reason>).` at the front of
+Notes, and the operator fixes the address in the file before uploading. The
+self-check lets a flagged row through with a blank city or ZIP and still fails
+an unflagged one.
+
+Flagged rows go through the ledger like any other, so each ships ONCE. A
+ZIP-less row has no ZIP to pin it, so its ledger key uses state + county
+instead; ZIP-bearing keys are unchanged. If a later run finds the ZIP for a
+house first shipped without one, the key differs and it ships once more.
+
+## The all-states SkipTrace folder (2026-10-13)
+
+Every state run also adds its newly shipped properties to
+`output/foreclosure_listings/SkipTrace/`, so the day's skip trace is one file
+instead of one per state:
+
+- `All_States_Foreclosure_Skiptrace_<mm-dd-yyyy>.csv` -- clean rows, every state.
+- `Need_review_<mm-dd-yyyy>.csv` -- rows whose address needs a look. The same
+  six columns with a clean Notes, plus a seventh `Review Reason` column after
+  `Foreclosure Case Number`. Fix the address, drop the reason cell, and the row
+  pastes straight into the skip-trace file.
+
+The per-state folders are unchanged; the state file still carries its review
+rows at the top. Each run adds only what it shipped itself, so re-running a
+state the same day duplicates nothing and never touches edits you made in the
+review file, and a house cannot land in both files. Both files are written
+even when empty and are read back and checked (the skip-trace file refuses a
+review row, the review file refuses an unflagged one). The write happens
+before the ledger commit, so a failure there records nothing as shipped.
+
+## Massachusetts (2026-10-13)
+
+Three sources, all shared firm classes: ServiceLink (21 rows), Brock & Scott
+(108) and LOGS Legal (58). First run: 149 listings -> 142 properties, every row
+with ZIP, city and county, 0 Smarty calls. Brock's case column pairs the firm
+file number with the Land Court Servicemembers docket (`25 SM 000416`).
+
+LOGS's MA report is a different dataset from AL/TN and is read by
+`firms.logs_legal.LogsLegalSalesReport`: entity `web Sales Report ME` (sic),
+typed `SALE_DATE` is the CURRENT date, case number is `CASE_FILE_NUMB`, no bid.
+`ON TERMINAL HOLD` and "Cancelled" are filtered; `DELAYED` (postponed) ships
+with a warning. logs.com served this page without a Cloudflare challenge on
+2026-10-13; if it starts challenging, `--state MA --refresh-powerbi`.

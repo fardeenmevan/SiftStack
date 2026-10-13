@@ -195,7 +195,10 @@ _ORDINAL = {
 # shipped in the first version and the fixture test below exists to keep it
 # from coming back.
 _UNIT_RE = re.compile(
-    r"(?:\b(APT|APARTMENT|UNIT|STE|SUITE|BLDG|BUILDING|LOT|RM|ROOM|FL|FLOOR|TRLR|PMB)\.?\s*|#\s*)"
+    # "(?:NO...)?": Massachusetts writes "Unit No. 9" / "Unit No.79", and the
+    # "No." is not the unit.
+    r"(?:\b(APT|APARTMENT|UNIT|STE|SUITE|BLDG|BUILDING|LOT|RM|ROOM|FL|FLOOR|TRLR|PMB)\.?\s*"
+    r"(?:NO\b\.?\s*)?|#\s*)"
     r"([A-Za-z0-9-]+)\s*$",
     re.I,
 )
@@ -205,6 +208,7 @@ _STATE_NAMES = {
     "florida": "FL", "texas": "TX", "illinois": "IL", "louisiana": "LA",
     "south carolina": "SC", "north carolina": "NC", "virginia": "VA",
     "arkansas": "AR", "kentucky": "KY", "missouri": "MO",
+    "massachusetts": "MA",
 }
 
 # The comma is optional because RAS Crane writes "MEMPHIS, TN, 38125"; without

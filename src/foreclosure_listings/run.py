@@ -303,20 +303,13 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     logger.info("merge: %d listings -> %d properties (%d groups merged)",
                 len(kept), len(merged), len(merge_map))
 
-    # Anything Smarty could not stand behind is held back with its reason and
-    # kept out of the ledger, so the next run tries it again.
-    review_rows, unverified = [], {}
+    # Anything Smarty could not stand behind ships anyway, flagged at the top
+    # of the file with its reason, for the operator to correct in place.
+    unverified = {}
     for listing in merged:
         reason = smarty_mod.unverified_reason(listing)
-        if not reason:
-            continue
-        unverified[id(listing)] = reason
-        review_rows.append({
-            "Source": listing.source, "Case Number": listing.case_number,
-            "Sale Date": listing.sale_date, "County": listing.county,
-            "Street": listing.street, "Unit": listing.unit, "City": listing.city,
-            "State": listing.state, "Zip": listing.zip, "Reason": reason,
-        })
+        if reason:
+            unverified[id(listing)] = reason
 
     book = ledger_mod.Ledger(ledger_mod.default_path())
     to_ship, lstats, verdicts = ledger_mod.apply(
@@ -324,7 +317,15 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         reemit_rescheduled=reemit_rescheduled, unverified=unverified,
     )
 
-    path = writers.write_skiptrace_csv(to_ship, out_dir, state, run_date, common)
+    path = writers.write_skiptrace_csv(to_ship, out_dir, state, run_date, common,
+                                       flags=unverified)
+
+    # The same rows again, into the all-states folder, so the team uploads one
+    # file a day instead of one per state. Before the ledger commit, like the
+    # state file: if this fails nothing is recorded as shipped and the next
+    # run offers these rows again.
+    combined = writers.append_combined(
+        writers.skiptrace_rows(to_ship, state, common, flags=unverified), run_date)
 
     # Only now, with the file written and read back clean, is anything recorded
     # as handled.
@@ -332,7 +333,6 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     book.prune(today)
     book.save(run_date)
 
-    writers.write_needs_review(review_rows, out_dir)
     writers.write_suppressed(lstats.suppressed, out_dir)
     writers.write_updates(lstats.updates, out_dir)
     writers.write_merge_map(merge_map, out_dir)
@@ -347,9 +347,10 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         "known": lstats.known,
         "rescheduled": lstats.rescheduled,
         "second_events": lstats.second_events,
-        "needs_review": len(review_rows),
+        "flagged": lstats.flagged,
         "shipped": len(to_ship),
         "ledger_entries": len(book.entries),
+        "combined": combined,
         "smarty": {"resolved": stats.resolved, "cached": stats.cached,
                    "billed": stats.attempted,
                    "already_complete": stats.already_complete,
@@ -596,7 +597,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="foreclosure_listings",
         description="Pull foreclosure sale listings for one state.",
     )
-    p.add_argument("--state", default="AL", help="two-letter state code (default AL)")
+    p.add_argument("--state", action="append", default=None,
+                   help="state code; repeat it or give a comma list (AL,TN), "
+                        "or 'all' (default AL)")
     p.add_argument("--sources", default="",
                    help="comma-separated source keys; default is every enabled source")
     p.add_argument("--lead-days", type=int, default=DEFAULT_LEAD_DAYS,
@@ -629,34 +632,75 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose)
 
+    try:
+        states = parse_states(",".join(args.state or ["AL"]))
+    except ValueError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+
     if args.doctor:
-        return doctor(args.state)
+        return combine_exit_codes([doctor(s) for s in states])
 
     if args.refresh_powerbi:
-        return refresh_powerbi(args.state, args.sources)
+        return combine_exit_codes([refresh_powerbi(s, args.sources) for s in states])
 
     if args.lead_days < 0:
         print("--lead-days cannot be negative", file=sys.stderr)
         return 2
-
-    result = run(
-        args.state, sources=args.sources, lead_days=args.lead_days,
-        dry_run=args.dry_run, replay=args.replay, use_proxy=args.proxy,
-        max_pages=args.max_pages, reemit_rescheduled=args.reemit_rescheduled,
-        verify_all=args.verify_all,
-    )
-
-    if result.config_error:
-        print(f"\nconfiguration error: {result.config_error}", file=sys.stderr)
-        return result.exit_code()
+    if args.sources and len(states) > 1:
+        print("--sources names one state's sources; use it with a single --state",
+              file=sys.stderr)
+        return 2
 
     today = datetime.strptime(config.run_date(), "%Y-%m-%d").date()
-    print()
-    print(writers.summary_text(
-        result, lead_days=args.lead_days,
-        window_start=today + timedelta(days=args.lead_days),
-    ))
-    return result.exit_code()
+    codes = []
+    for state in states:
+        result = run(
+            state, sources=args.sources, lead_days=args.lead_days,
+            dry_run=args.dry_run, replay=args.replay, use_proxy=args.proxy,
+            max_pages=args.max_pages, reemit_rescheduled=args.reemit_rescheduled,
+            verify_all=args.verify_all,
+        )
+        codes.append(result.exit_code())
+        if result.config_error:
+            print(f"\n{state}: configuration error: {result.config_error}", file=sys.stderr)
+            continue
+        print()
+        print(writers.summary_text(
+            result, lead_days=args.lead_days,
+            window_start=today + timedelta(days=args.lead_days),
+        ))
+
+    if len(states) > 1:
+        print("\n" + "  ".join(f"{s}: exit {c}" for s, c in zip(states, codes)))
+    return combine_exit_codes(codes)
+
+
+# Most serious first, the same order RunResult.exit_code() applies within a run.
+_EXIT_PRECEDENCE = (2, 4, 3, 1, 0)
+
+
+def combine_exit_codes(codes) -> int:
+    """One exit code for several states: the most serious one wins."""
+    for code in _EXIT_PRECEDENCE:
+        if code in codes:
+            return code
+    return max(codes) if codes else 0
+
+
+def parse_states(value: str) -> list:
+    """``"AL"``, ``"AL,TN"`` or ``"all"`` -> a list of state codes with packs."""
+    have = registry.available_states()
+    raw = (value or "").strip()
+    if "all" in [s.strip().lower() for s in raw.split(",")]:
+        return have
+    states = list(dict.fromkeys(s.strip().upper() for s in raw.split(",") if s.strip()))
+    if not states:
+        raise ValueError("--state is required")
+    unknown = [s for s in states if s not in have]
+    if unknown:
+        raise ValueError(f"no source pack for {unknown}; have {have}")
+    return states
 
 
 if __name__ == "__main__":

@@ -23,9 +23,10 @@ nothing it has already looked up. A hit is cached forever, since addresses do
 not move. A miss is cached for 30 days and then retried, because new
 construction gets added to the delivery point database.
 
-**An address Smarty cannot verify is never shipped blank.** It goes to
-``_needs_review.csv`` with the reason, and it is deliberately kept out of the
-ledger so the next run tries again once the source publishes a better line.
+**An address Smarty cannot verify ships FLAGGED, never silently.** It leads
+the skip-trace file with ``REVIEW ADDRESS (<reason>)`` at the front of Notes so
+the operator corrects it in place, and it is recorded in the ledger like any
+other row so it is not shipped twice.
 """
 
 import hashlib

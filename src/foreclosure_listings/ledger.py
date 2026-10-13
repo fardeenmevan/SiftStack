@@ -23,6 +23,7 @@ blind the operator to repeat distress. Writes are atomic and dated backups are
 kept, so a bad write is recoverable and re-emission can be forced.
 """
 
+import hashlib
 import json
 import logging
 import shutil
@@ -68,7 +69,7 @@ class LedgerStats:
     rescheduled: int = 0
     reopened: int = 0
     second_events: int = 0
-    unverified_skipped: int = 0
+    flagged: int = 0          # shipped, but the address needs a human look
     entries: int = 0
     suppressed: list = field(default_factory=list)
     updates: list = field(default_factory=list)
@@ -102,7 +103,17 @@ class Ledger:
 
     @staticmethod
     def key(listing) -> str:
-        return normalize.property_key(listing.street, listing.unit, listing.zip)
+        # A ZIP pins the house to one place. Without one, a bare street like
+        # "123 Main St" exists in every county of every state on this one
+        # ledger, so the state and county stand in for it. ZIP-bearing keys are
+        # unchanged, so no existing entry moves.
+        if normalize.zip5(listing.zip):
+            return normalize.property_key(listing.street, listing.unit, listing.zip)
+        raw = "|".join([normalize.normalize_street(listing.street),
+                        (listing.unit or "").upper(), "nozip",
+                        (listing.state or "").upper(),
+                        normalize.clean_text(listing.county).upper()])
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
     def classify(self, listing, *, today: date) -> Verdict:
         """Decide what one listing is, without recording anything."""
@@ -247,19 +258,19 @@ def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
             })
             continue
 
-        reason = unverified.get(id(listing), "")
-        if reason:
-            # An address Smarty could not confirm is kept out of the ledger
-            # entirely, so the next run tries again rather than remembering a
-            # half-resolved property forever.
-            stats.unverified_skipped += 1
-            continue
+        # An address Smarty could not confirm still ships and is recorded like
+        # any other; the writer flags it so the operator fixes it in the file
+        # (2026-10-12). Holding it back meant a real lead sat in a side file
+        # until someone went looking, and came back on every run until then.
+        flagged = bool(unverified.get(id(listing), ""))
 
         verdict = ledger.classify(listing, today=today)
         if verdict.kind in (NEW, REOPENED):
             to_ship.append(listing)
             shipped_this_run[key] = listing
             verdicts.append((listing, verdict))
+            if flagged:
+                stats.flagged += 1
             if verdict.kind == NEW:
                 stats.new += 1
             else:

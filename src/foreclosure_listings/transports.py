@@ -43,6 +43,8 @@ _CHALLENGE_MARKERS = (
     "enable javascript and cookies",
     "attention required",
     "please verify you are a human",
+    # Halliday Watkins' host splash (2026-10-12): HTTP 200, sets wssplashchk.
+    "please wait while your request is being verified",
 )
 
 _RETRY_STATUS = {429, 500, 502, 503, 504}

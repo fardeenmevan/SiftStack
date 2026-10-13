@@ -5,6 +5,9 @@ what happened without opening eight CSVs:
 
     output/foreclosure_listings/
       _state/                                  ledger, caches, snapshots
+      SkipTrace/                               every state's new rows, one file a day
+        All_States_Foreclosure_Skiptrace_10-13-2026.csv
+        Need_review_10-13-2026.csv
       Alabama/
         runs_index.csv                         one line per run, ever
         Alabama New Listings 2026-09-22/
@@ -33,9 +36,10 @@ ROOT = Path(config.OUTPUT_DIR) / "foreclosure_listings"
 STATE_ROOT = ROOT / "_state"
 SNAPSHOT_ROOT = STATE_ROOT / "snapshots"
 RUN_LOG = STATE_ROOT / "runs.jsonl"
+SKIPTRACE_ROOT = ROOT / "SkipTrace"
 
 STATE_NAMES = {
-    "AL": "Alabama", "GA": "Georgia", "MS": "Mississippi", "TN": "Tennessee",
+    "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "MS": "Mississippi", "TN": "Tennessee",
     "TX": "Texas", "IL": "Illinois", "FL": "Florida", "LA": "Louisiana",
     "SC": "South Carolina", "NC": "North Carolina", "AR": "Arkansas",
 }
@@ -98,7 +102,7 @@ def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
     plain.mkdir(parents=True, exist_ok=True)
 
     stale = [f"{key}.csv" for key in source_keys]
-    stale += ["_rejects.csv", "_filtered.csv", "_needs_review.csv",
+    stale += ["_rejects.csv", "_filtered.csv", "_needs_review.csv", "_still_held.csv",
               "_suppressed.csv", "_updates.csv", "_merge_map.csv",
               "_SUMMARY.txt", "run_manifest.json"]
     for name in stale:
@@ -108,11 +112,10 @@ def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
             pass
         except OSError as exc:
             logger.warning("could not clear stale %s: %s", name, exc)
-    for old in plain.glob("*_skiptrace_*.csv"):
-        try:
-            old.unlink()
-        except OSError as exc:
-            logger.warning("could not clear stale %s: %s", old.name, exc)
+    # The day's skip-trace file is deliberately NOT cleared. Unlike the files
+    # above it is not "this run's view": every row in it is a property the
+    # ledger already records as shipped, so deleting it here loses those rows
+    # for good. write_skiptrace_csv adds to it instead.
     return plain
 
 
@@ -245,17 +248,25 @@ def summary_text(run, *, lead_days: int, window_start) -> str:
         lines.append(
             f"  {d.get('listings_in', 0)} listings -> {d.get('properties', 0)} "
             f"properties ({d.get('merged_groups', 0)} merged across sources), "
-            f"{d.get('needs_review', 0)} held for review"
+            f"{d.get('flagged', 0)} flagged for address review "
+            f"(top of the file, Notes starts {REVIEW_PREFIX})"
         )
         sm = d.get("smarty") or {}
         if sm.get("no_credentials"):
             lines.append("  ! Smarty is not configured, so ZIP and county could "
-                         "not be completed -- see _needs_review.csv")
+                         "not be completed -- those rows are flagged REVIEW ADDRESS")
         else:
             lines.append(f"  smarty: {sm.get('resolved', 0)} resolved, "
                          f"{sm.get('cached', 0)} cached, "
                          f"{sm.get('unverified', 0)} unverified")
         lines.append(f"  {Path(d.get('skiptrace_csv', '')).name}")
+        c = d.get("combined") or {}
+        if c:
+            lines.append(
+                f"  all states: +{c.get('skiptrace_added', 0)} to "
+                f"{Path(c.get('skiptrace_csv', '')).name} ({c.get('skiptrace_rows', 0)} rows), "
+                f"+{c.get('review_added', 0)} to {Path(c.get('review_csv', '')).name} "
+                f"({c.get('review_rows', 0)} rows)")
         lines.append("")
 
     if skipped:
@@ -370,11 +381,6 @@ SKIPTRACE_COLUMNS = [
     "Foreclosure Case Number",
 ]
 
-NEEDS_REVIEW_COLUMNS = [
-    "Source", "Case Number", "Sale Date", "County",
-    "Street", "Unit", "City", "State", "Zip", "Reason",
-]
-
 SUPPRESSED_COLUMNS = [
     "Property Key", "Verdict", "Street", "City", "Zip",
     "Sale Date", "Sources", "Reason",
@@ -390,17 +396,49 @@ MERGE_MAP_COLUMNS = [
 ]
 
 
+# Starts the Notes cell of a row whose address Smarty could not stand behind.
+# Those rows ship anyway (the operator fixes them in the file) and sort to the
+# top so they are corrected in one place. The prefix is also what tells the
+# self-check that a blank city or ZIP on that row is expected.
+REVIEW_PREFIX = "REVIEW ADDRESS"
+
+
+def review_note(reason: str, note: str) -> str:
+    return f"{REVIEW_PREFIX} ({reason}). {note}"
+
+
+# The all-states review file carries the reason in its own column, after the
+# six skip-trace columns, so Notes stays exactly what would be uploaded.
+REVIEW_COLUMNS = SKIPTRACE_COLUMNS + ["Review Reason"]
+
+
 class SkipTraceCheckFailed(Exception):
     """The written file is not fit to upload. Different from a source failing."""
 
 
-def write_skiptrace_csv(listings: list, out_dir: Path, state: str,
-                        run_date: str, common_urls: dict) -> Path:
-    """The file the team actually uploads. Written, then read back and checked."""
+def skiptrace_rows(listings: list, state: str, common_urls: dict,
+                   flags: dict = None) -> list:
+    """The six-column rows for a set of listings, flagged rows first.
+
+    ``flags`` maps ``id(listing)`` to the reason its address needs a human
+    look; those rows carry the reason at the front of Notes. Each row also
+    carries the bare note and the reason under their own keys, which the
+    six-column writer ignores and the all-states review file uses.
+    """
     from foreclosure_listings import notes as notes_mod
 
-    rows = [{
-        "Notes": notes_mod.build_note(l, common_url=common_urls.get(l.source, "")),
+    flags = flags or {}
+
+    def _note(l):
+        note = notes_mod.build_note(l, common_url=common_urls.get(l.source, ""))
+        reason = flags.get(id(l))
+        return review_note(reason, note) if reason else note
+
+    listings = sorted(listings, key=lambda l: id(l) not in flags)  # stable
+    return [{
+        "Notes": _note(l),
+        "_plain_note": notes_mod.build_note(l, common_url=common_urls.get(l.source, "")),
+        "Review Reason": flags.get(id(l), ""),
         # A bare appended unit reads as part of the street name to a
         # skip-trace vendor -- "219 Pleasure Point Rd B3" looks like a road
         # called "Rd B3". The USPS secondary-unit marker keeps it separable.
@@ -411,13 +449,118 @@ def write_skiptrace_csv(listings: list, out_dir: Path, state: str,
         "Foreclosure Case Number": l.case_number,
     } for l in listings]
 
+
+def write_skiptrace_csv(listings: list, out_dir: Path, state: str,
+                        run_date: str, common_urls: dict,
+                        flags: dict = None) -> Path:
+    """The state's file. Written, then read back and checked.
+
+    Flagged rows lead the file with the reason at the front of Notes.
+    """
+    rows = skiptrace_rows(listings, state, common_urls, flags)
+
     name = f"{state_name(state).lower().replace(' ', '_')}_skiptrace_{run_date}.csv"
-    path = _write_rows(Path(out_dir) / name, SKIPTRACE_COLUMNS, rows)
+    target = Path(out_dir) / name
+
+    # A second run on the same day must ADD to the day's file, never replace
+    # it. The ledger has already recorded the earlier run's properties as
+    # shipped, so a rewrite would hold only what is new since then and the
+    # earlier rows would silently never ship at all.
+    rows = _carry_forward(target, rows)
+
+    path = _write_rows(target, SKIPTRACE_COLUMNS, rows)
     check_skiptrace_csv(path, state, expected_rows=len(rows))
     return path
 
 
-def check_skiptrace_csv(path: Path, state: str, *, expected_rows: int) -> None:
+def _skiptrace_key(row: dict) -> tuple:
+    from foreclosure_listings import normalize
+
+    # The state is in the key for the all-states file, where a ZIP-less
+    # "123 Main St" could otherwise match a different state's row.
+    return (normalize.normalize_street(row.get("Property Street", "")),
+            normalize.zip5(row.get("Property Zip Code", "")),
+            (row.get("Property State", "") or "").strip().upper())
+
+
+def _read_skiptrace(path: Path, columns=None) -> list:
+    """Rows already in a skip-trace-format file, or [] if there is none."""
+    import csv as _csv
+
+    columns = columns or SKIPTRACE_COLUMNS
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        reader = _csv.DictReader(fh)
+        if reader.fieldnames != columns:
+            raise SkipTraceCheckFailed(
+                f"{path.name} already exists with header {reader.fieldnames}; "
+                f"refusing to merge into a file in a different format")
+        return list(reader)
+
+
+def _carry_forward(path: Path, new_rows: list, also_seen=(), columns=None) -> list:
+    """Earlier rows already in today's file, then the new ones not among them.
+
+    ``also_seen`` holds rows from a sibling file whose keys also count as
+    already present, so a row cannot land in both combined files.
+    """
+    earlier = _read_skiptrace(path, columns)
+    seen = {_skiptrace_key(r) for r in list(earlier) + list(also_seen)}
+    added = [r for r in new_rows if _skiptrace_key(r) not in seen]
+    if earlier:
+        logger.info("%s: kept %d row(s) from an earlier run today, added %d",
+                    path.name, len(earlier), len(added))
+    return earlier + added
+
+
+def combined_paths(run_date: str) -> tuple:
+    """``(skiptrace, need_review)`` in the all-states folder for one day."""
+    y, m, d = run_date.split("-")
+    stamp = f"{m}-{d}-{y}"
+    return (SKIPTRACE_ROOT / f"All_States_Foreclosure_Skiptrace_{stamp}.csv",
+            SKIPTRACE_ROOT / f"Need_review_{stamp}.csv")
+
+
+def append_combined(rows: list, run_date: str) -> dict:
+    """Add one state's newly shipped rows to the day's all-states files.
+
+    Clean rows go to the skip-trace file, rows whose address needs a look go
+    to the review file. The review file is the same six columns plus
+    ``Review Reason`` at the end, with Notes left clean, so a corrected review
+    row minus its last cell can be pasted straight into the skip-trace file. Each state's run only adds
+    what it shipped itself, so running a state twice in a day never duplicates
+    a row, and the operator's edits in the review file are never overwritten.
+    Both files are written even when empty, and both are read back and checked.
+    """
+    from foreclosure_listings import registry
+
+    skip_path, review_path = combined_paths(run_date)
+    clean = [r for r in rows if not r.get("Review Reason")]
+    review = [dict(r, Notes=r.get("_plain_note") or r["Notes"])
+              for r in rows if r.get("Review Reason")]
+
+    old_skip = _read_skiptrace(skip_path)
+    old_review = _read_skiptrace(review_path, REVIEW_COLUMNS)
+    skip_rows = _carry_forward(skip_path, clean, also_seen=old_review)
+    review_rows = _carry_forward(review_path, review, also_seen=old_skip,
+                                 columns=REVIEW_COLUMNS)
+
+    states = set(registry.available_states())
+    _write_rows(skip_path, SKIPTRACE_COLUMNS, skip_rows)
+    _write_rows(review_path, REVIEW_COLUMNS, review_rows)
+    check_skiptrace_csv(skip_path, states, expected_rows=len(skip_rows), flagged=False)
+    check_skiptrace_csv(review_path, states, expected_rows=len(review_rows), flagged=True)
+    return {
+        "skiptrace_csv": str(skip_path), "skiptrace_rows": len(skip_rows),
+        "skiptrace_added": len(skip_rows) - len(old_skip),
+        "review_csv": str(review_path), "review_rows": len(review_rows),
+        "review_added": len(review_rows) - len(old_review),
+    }
+
+
+def check_skiptrace_csv(path: Path, state, *, expected_rows: int,
+                        flagged=None) -> None:
     """Re-read the file just written and prove it is uploadable.
 
     Checking the object in memory would only prove the writer agrees with
@@ -425,6 +568,11 @@ def check_skiptrace_csv(path: Path, state: str, *, expected_rows: int) -> None:
     drifted, or a row count that does not match what was intended -- and "the
     file is wrong" is a different operator action from "a source is down",
     which is why it raises rather than returning a warning.
+
+    ``state`` is one code, or a collection of them for the all-states file.
+    ``flagged`` True is the all-states review file: its own header, a
+    ``Review Reason`` on every row and no prefix in Notes. False means no row
+    may carry the review prefix; None allows either (the per-state file).
     """
     import csv as _csv
     import re as _re
@@ -436,25 +584,37 @@ def check_skiptrace_csv(path: Path, state: str, *, expected_rows: int) -> None:
             header = next(reader)
         except StopIteration:
             raise SkipTraceCheckFailed(f"{path.name} is empty; it has no header")
-        if header != SKIPTRACE_COLUMNS:
+        want_header = REVIEW_COLUMNS if flagged is True else SKIPTRACE_COLUMNS
+        if header != want_header:
             raise SkipTraceCheckFailed(
-                f"{path.name} header is {header}, expected {SKIPTRACE_COLUMNS}")
+                f"{path.name} header is {header}, expected {want_header}")
         rows = list(reader)
 
     if len(rows) != expected_rows:
         problems.append(f"wrote {expected_rows} rows but read back {len(rows)}")
 
-    want_state = state.upper()
+    want = {state.upper()} if isinstance(state, str) else {s.upper() for s in state}
     for i, row in enumerate(rows, start=2):
-        note, street, city, st, zipcode, _case = row
+        note, street, city, st, zipcode, _case = row[:6]
         where = f"line {i}"
+        is_flagged = note.startswith(REVIEW_PREFIX)
+        if flagged is True:
+            if not (row[6] if len(row) > 6 else "").strip():
+                problems.append(f"{where}: a review file row with no Review Reason")
+            if is_flagged:
+                problems.append(f"{where}: the reason belongs in Review Reason, not Notes")
+            is_flagged = True
+        if flagged is False and is_flagged:
+            problems.append(f"{where}: a {REVIEW_PREFIX!r} row in the skip-trace file")
         if not street.strip():
             problems.append(f"{where}: empty Property Street")
-        if not city.strip():
+        if not city.strip() and not is_flagged:
             problems.append(f"{where}: empty Property City")
-        if st.strip().upper() != want_state:
-            problems.append(f"{where}: Property State is {st!r}, expected {want_state!r}")
-        if not _re.fullmatch(r"\d{5}", zipcode.strip()):
+        if st.strip().upper() not in want:
+            problems.append(f"{where}: Property State is {st!r}, expected "
+                            f"{' or '.join(sorted(want))}")
+        if not _re.fullmatch(r"\d{5}", zipcode.strip()) and not (
+                is_flagged and not zipcode.strip()):
             problems.append(f"{where}: Property Zip Code {zipcode!r} is not 5 digits")
         if not _re.match(r"^.+ Count(y|ies), [A-Z]{2} Foreclosure Sale "
                          r"\d{2}-\d{2}-\d{4}", note.strip()):
@@ -465,10 +625,6 @@ def check_skiptrace_csv(path: Path, state: str, *, expected_rows: int) -> None:
         more = f" (and {len(problems) - len(head)} more)" if len(problems) > len(head) else ""
         raise SkipTraceCheckFailed(
             f"{path.name} failed its self-check: " + "; ".join(head) + more)
-
-
-def write_needs_review(rows: list, out_dir: Path) -> Path:
-    return _write_rows(Path(out_dir) / "_needs_review.csv", NEEDS_REVIEW_COLUMNS, rows)
 
 
 def write_suppressed(rows: list, out_dir: Path) -> Path:

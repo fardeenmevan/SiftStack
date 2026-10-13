@@ -8,6 +8,7 @@ hides a live listing.
 No network. Run: python tests/test_foreclosure_listings_pipeline.py  (or pytest)
 """
 
+import csv
 import json
 import os
 import sys
@@ -250,17 +251,56 @@ def test_the_ledger_key_ignores_the_case_number():
     assert ledger_mod.Ledger.key(a) == ledger_mod.Ledger.key(b)
 
 
-def test_an_unverified_address_never_enters_the_ledger():
-    """So the next run tries it again once the source publishes a better line."""
+def test_an_unverified_address_ships_flagged_and_only_once():
+    """The operator fixes it in the file; the ledger keeps it from shipping twice."""
     book = _ledger()
     row = L(zip="")
     ship, stats, verdicts = ledger_mod.apply(
         book, [row], today=TODAY, run_date="2026-09-22",
         unverified={id(row): "no ZIP code"},
     )
-    assert ship == [] and stats.unverified_skipped == 1
+    assert ship == [row] and stats.flagged == 1 and stats.new == 1
     ledger_mod.commit(book, verdicts, run_date="2026-09-22")
-    assert book.entries == {}
+
+    again = L(zip="")
+    ship, stats, _ = ledger_mod.apply(
+        book, [again], today=TODAY, run_date="2026-09-23",
+        unverified={id(again): "no ZIP code"},
+    )
+    assert ship == [] and stats.flagged == 0 and stats.known == 1
+
+
+def test_a_zipless_key_is_scoped_to_state_and_county():
+    """One ledger serves every state; a bare street must not collide across them."""
+    tn = L(street="123 Main St", zip="", state="TN", county="Shelby")
+    al = L(street="123 Main St", zip="", state="AL", county="Shelby")
+    assert ledger_mod.Ledger.key(tn) != ledger_mod.Ledger.key(al)
+    # ...while a ZIP-bearing key is exactly what it always was.
+    assert ledger_mod.Ledger.key(L()) == notes.normalize.property_key(
+        "805 Lance Blvd", "", "35206")
+
+
+def test_flagged_rows_lead_the_file_and_pass_the_self_check():
+    out = Path(tempfile.mkdtemp())
+    good, bad = L(), L(street="707 Old Elizabethon Hwy", city="", zip="")
+    path = writers.write_skiptrace_csv(
+        [good, bad], out, "AL", "2026-09-22", {},
+        flags={id(bad): "no ZIP code"},
+    )
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["Property Street"] == "707 Old Elizabethon Hwy"
+    assert rows[0]["Notes"].startswith("REVIEW ADDRESS (no ZIP code). ")
+    assert not rows[1]["Notes"].startswith("REVIEW")
+
+
+def test_a_blank_zip_without_the_flag_still_fails_the_self_check():
+    out = Path(tempfile.mkdtemp())
+    try:
+        writers.write_skiptrace_csv([L(zip="")], out, "AL", "2026-09-22", {})
+    except writers.SkipTraceCheckFailed:
+        return
+    raise AssertionError("an unflagged blank ZIP was accepted")
 
 
 def test_every_suppression_is_written_down():
@@ -338,10 +378,13 @@ def test_a_failed_source_cannot_leave_yesterdays_csv_behind(tmp=None):
         d = writers.run_dir("AL", "2026-01-02", complete=True)
         d.mkdir(parents=True)
         (d / "foreclosure_hotline.csv").write_text("stale,rows\n1,2\n", encoding="utf-8")
-        (d / "al_skiptrace_2026-01-02.csv").write_text("stale\n", encoding="utf-8")
+        (d / "alabama_skiptrace_2026-01-02.csv").write_text("earlier\n", encoding="utf-8")
         out = writers.prepare_run_dir("AL", "2026-01-02", ["foreclosure_hotline"])
         assert not (out / "foreclosure_hotline.csv").exists()
-        assert not list(out.glob("*_skiptrace_*.csv"))
+        # The day's skip-trace file is NOT a per-run view: its rows are already
+        # recorded as shipped in the ledger, so clearing it loses them for good
+        # (it did, once, on 2026-10-05). It survives and is added to.
+        assert (out / "alabama_skiptrace_2026-01-02.csv").exists()
     finally:
         writers.ROOT = old_root
 
@@ -533,6 +576,201 @@ def test_cached_key_run_is_flagged_in_the_summary():
     clean = logs_legal.parse([doc], ParseContext(state="AL", run_date="2026-09-28",
                                                  window_start=date(2026, 10, 5)))
     assert clean.notes == []
+
+
+def test_a_second_run_on_the_same_day_adds_to_the_file_instead_of_replacing_it():
+    """The ledger already counts the first run's rows as shipped, so a rewrite
+    would drop them from the day's file and they would never ship at all."""
+    import tempfile, pathlib
+    from foreclosure_listings import writers
+    from foreclosure_listings.models import Listing
+
+    def lst(street, zipcode):
+        return Listing(source="x", street=street, city="Memphis", state="TN",
+                       zip=zipcode, county="Shelby", sale_date=date(2026, 11, 3))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        old_root = writers.ROOT
+        writers.ROOT = pathlib.Path(tmp)
+        try:
+            out = writers.prepare_run_dir("TN", "2026-10-05", ["x"])
+            first = writers.write_skiptrace_csv([lst("1 Sample Dr", "38125")], out, "TN",
+                                                "2026-10-05", {})
+            # The second run goes through the same start-of-run step a real one does.
+            assert writers.prepare_run_dir("TN", "2026-10-05", ["x"]) == out
+        finally:
+            writers.ROOT = old_root
+        writers.write_skiptrace_csv([lst("2 Sample Dr", "38118"),
+                                     lst("1 SAMPLE DRIVE", "38125")], out, "TN",
+                                    "2026-10-05", {})
+        rows = first.read_text(encoding="utf-8-sig").splitlines()[1:]
+        assert len(rows) == 2, rows                 # kept the morning row, no repeat
+        assert "1 Sample Dr" in rows[0] and "2 Sample Dr" in rows[1]
+        # A rerun that finds nothing new leaves the day's file intact.
+        writers.write_skiptrace_csv([], out, "TN", "2026-10-05", {})
+        assert len(first.read_text(encoding="utf-8-sig").splitlines()) == 3
+
+
+def test_states_can_be_repeated_comma_listed_or_all():
+    from foreclosure_listings import run as r
+
+    def states(*argv):
+        ns = r.build_parser().parse_args(list(argv))
+        return r.parse_states(",".join(ns.state or ["AL"]))
+
+    assert states() == ["AL"]
+    assert states("--state", "AL", "--state", "TN") == ["AL", "TN"]
+    assert states("--state", "al,tn") == ["AL", "TN"]
+    assert set(states("--state", "all")) >= {"AL", "TN"}
+    assert r.combine_exit_codes([0, 1, 0]) == 1
+    assert r.combine_exit_codes([3, 4]) == 4      # integrity outranks blocked
+    try:
+        r.parse_states("AL,ZZ")
+    except ValueError:
+        return
+    raise AssertionError("an unknown state was accepted")
+
+
+def _combined_sandbox():
+    """Point the all-states folder at a temp dir; returns (tmpdir, restore)."""
+    import tempfile, pathlib
+    from foreclosure_listings import writers
+
+    tmp = tempfile.TemporaryDirectory()
+    old = writers.SKIPTRACE_ROOT
+    writers.SKIPTRACE_ROOT = pathlib.Path(tmp.name) / "SkipTrace"
+
+    def restore():
+        writers.SKIPTRACE_ROOT = old
+        tmp.cleanup()
+    return restore
+
+
+def _row(street, zipcode, state, county="Knox", flag=""):
+    from foreclosure_listings import writers
+    l = Listing(source="x", street=street, city="Town", state=state, zip=zipcode,
+                county=county, sale_date=date(2026, 11, 3), case_number="C-1")
+    flags = {id(l): flag} if flag else {}
+    return writers.skiptrace_rows([l], state, {}, flags=flags)[0]
+
+
+def _read(path):
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        return list(csv.DictReader(fh))
+
+
+def test_combined_files_are_named_for_the_day_in_mm_dd_yyyy():
+    skip, review = writers.combined_paths("2026-10-13")
+    assert skip.name == "All_States_Foreclosure_Skiptrace_10-13-2026.csv"
+    assert review.name == "Need_review_10-13-2026.csv"
+    assert skip.parent.name == review.parent.name == "SkipTrace"
+
+
+def test_combined_splits_review_rows_out_and_accumulates_states():
+    restore = _combined_sandbox()
+    try:
+        writers.append_combined([_row("1 Elm St", "37919", "TN"),
+                                 _row("2 Oak St", "", "TN", flag="no ZIP")], "2026-10-13")
+        info = writers.append_combined([_row("3 Pine St", "01040", "MA", "Hampden")],
+                                       "2026-10-13")
+        skip, review = _read(info["skiptrace_csv"]), _read(info["review_csv"])
+        assert [r["Property State"] for r in skip] == ["TN", "MA"]
+        assert len(review) == 1 and review[0]["Review Reason"] == "no ZIP"
+        assert not review[0]["Notes"].startswith(writers.REVIEW_PREFIX)
+        assert list(review[0].keys()) == writers.REVIEW_COLUMNS
+        assert writers.REVIEW_COLUMNS[-2:] == ["Foreclosure Case Number", "Review Reason"]
+        assert list(skip[0].keys()) == writers.SKIPTRACE_COLUMNS
+        assert info["skiptrace_added"] == 1 and info["review_added"] == 0
+    finally:
+        restore()
+
+
+def test_rerunning_a_state_never_duplicates_a_combined_row():
+    restore = _combined_sandbox()
+    try:
+        rows = [_row("1 Elm St", "37919", "TN"), _row("2 Oak St", "", "TN", flag="no ZIP")]
+        writers.append_combined(rows, "2026-10-13")
+        info = writers.append_combined(rows, "2026-10-13")
+        assert info["skiptrace_rows"] == 1 and info["review_rows"] == 1
+        assert info["skiptrace_added"] == 0 and info["review_added"] == 0
+    finally:
+        restore()
+
+
+def test_the_same_street_in_two_states_is_two_rows():
+    restore = _combined_sandbox()
+    try:
+        writers.append_combined([_row("9 Main St", "", "TN", flag="no ZIP")], "2026-10-13")
+        info = writers.append_combined([_row("9 Main St", "", "AL", "Mobile",
+                                             flag="no ZIP")], "2026-10-13")
+        assert info["review_rows"] == 2
+    finally:
+        restore()
+
+
+def test_a_review_row_already_on_file_is_not_also_added_as_clean():
+    """Once the operator has a row in the review file, a later run that now
+    has a clean version of it must not put the house in both files."""
+    restore = _combined_sandbox()
+    try:
+        writers.append_combined([_row("4 Ash St", "37919", "TN", flag="county mismatch")],
+                                "2026-10-13")
+        info = writers.append_combined([_row("4 Ash St", "37919", "TN")], "2026-10-13")
+        assert info["skiptrace_rows"] == 0 and info["review_rows"] == 1
+    finally:
+        restore()
+
+
+def test_the_combined_self_check_refuses_a_review_row_in_the_skiptrace_file():
+    restore = _combined_sandbox()
+    try:
+        skip, _ = writers.combined_paths("2026-10-13")
+        writers._write_rows(skip, writers.SKIPTRACE_COLUMNS,
+                            [_row("2 Oak St", "", "TN", flag="no ZIP")])
+        try:
+            writers.check_skiptrace_csv(skip, {"TN", "AL"}, expected_rows=1, flagged=False)
+        except writers.SkipTraceCheckFailed as exc:
+            assert "REVIEW ADDRESS" in str(exc)
+            return
+        raise AssertionError("a review row passed the skip-trace file check")
+    finally:
+        restore()
+
+
+def test_ma_logs_report_reads_its_own_columns():
+    """The MA report's typed SALE_DATE is the CURRENT date, the case is
+    CASE_FILE_NUMB, and addresses chain 'aka' units and '(Town)' qualifiers."""
+    from foreclosure_listings.firms import logs_legal as firm
+    from foreclosure_listings.states.ma import SOURCES
+    from foreclosure_listings.states.ma.counties import INDEX
+
+    spec = next(s for s in SOURCES if s.key == "logs_legal")
+    impl = firm.LogsLegalSalesReport(spec, INDEX)
+    nov2 = 1793577600000                    # 2026-11-02 00:00 UTC
+    row = {"COUNTY_NAME": "Bristol", "Sale Date": "11/02/26", "SALE_DATE": nov2,
+           "ORIGINAL_SALE_DATE": 1781481600000, "SALE_TIME": 1791806400000,
+           "FULL_ADDRESS": "450 Somerset Avenue Unit No. 9 aka Unit No. 4-9 aka "
+                           "Unit No. 409, Hyde Park (Boston), Massachusetts 02780",
+           "CASE_FILE_NUMB": "25-050866", "STATUS_NAME": "DELAYED",
+           "AUCTIONEER": "Baystate Auction Co., Inc", "CASE_TYPE_NAME": "Foreclosure"}
+    l, code, detail = impl._to_listing(row, "sha", 0)
+    assert l is not None, (code, detail)
+    assert (l.street, l.unit, l.city, l.state, l.zip) == (
+        "450 Somerset Avenue", "9", "Hyde Park", "MA", "02780")
+    assert l.sale_date == date(2026, 11, 2) and l.case_number == "25-050866"
+    assert not l.filter_reason
+
+    dead = dict(row, STATUS_NAME="ON TERMINAL HOLD")
+    assert "TERMINAL" in impl._to_listing(dead, "sha", 0)[0].filter_reason
+    gone = dict(row, **{"Sale Date": "11/06/26 Cancelled"})
+    assert "cancelled" in impl._to_listing(gone, "sha", 0)[0].filter_reason
+
+
+def test_unit_no_is_not_the_unit():
+    from foreclosure_listings import normalize
+    assert normalize.extract_unit("79 High Pine Circle Unit No.79") == (
+        "79 High Pine Circle", "79")
+    assert normalize.extract_unit("11 River Road Unit 11") == ("11 River Road", "11")
 
 
 if __name__ == "__main__":
