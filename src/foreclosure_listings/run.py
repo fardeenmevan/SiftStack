@@ -261,7 +261,7 @@ def _run_source(spec, ctx, out_dir, *, replay: str = "", dry_run: bool = False):
 
 
 def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
-                       reemit_rescheduled=False, verify_all=False):
+                       reemit_rescheduled=True, verify_all=False):
     """Smarty -> merge -> ledger -> the skip-trace CSV.
 
     Order matters and is deliberate. Smarty runs after the per-source date
@@ -368,7 +368,7 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
 
 def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         dry_run: bool = False, replay: str = "", use_proxy: bool = False,
-        max_pages: int = 50, reemit_rescheduled: bool = False,
+        max_pages: int = 50, reemit_rescheduled: bool = True,
         verify_all: bool = False) -> RunResult:
     run_date = replay or config.run_date()
     today = datetime.strptime(config.run_date(), "%Y-%m-%d").date()
@@ -612,10 +612,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="route fetches through the configured proxy")
     p.add_argument("--max-pages", type=int, default=50,
                    help="runaway guard on pagination loops (default 50)")
-    p.add_argument("--reemit-rescheduled", action="store_true",
-                   help="also ship properties whose sale date has moved "
-                        "(off by default: the owner has not changed, so the "
-                        "contact was already bought)")
+    p.add_argument("--skip-rescheduled", action="store_true",
+                   help="do not ship properties whose sale date changed "
+                        "(by default a new sale date ships as a new listing)")
     p.add_argument("--verify-all", action="store_true",
                    help="send every row to Smarty, not just those missing a ZIP "
                         "or county; costs credits but adds the county cross-check")
@@ -658,7 +657,7 @@ def main(argv=None) -> int:
         result = run(
             state, sources=args.sources, lead_days=args.lead_days,
             dry_run=args.dry_run, replay=args.replay, use_proxy=args.proxy,
-            max_pages=args.max_pages, reemit_rescheduled=args.reemit_rescheduled,
+            max_pages=args.max_pages, reemit_rescheduled=not args.skip_rescheduled,
             verify_all=args.verify_all,
         )
         codes.append(result.exit_code())

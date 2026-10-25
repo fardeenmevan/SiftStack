@@ -60,6 +60,7 @@ class Verdict:
     listing: object = None
     reason: str = ""
     previous_date: date | None = None
+    shipped: bool = False
 
 
 @dataclass
@@ -115,9 +116,34 @@ class Ledger:
                         normalize.clean_text(listing.county).upper()])
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _place(street, unit, state, county) -> tuple:
+        return (normalize.normalize_street(street), (unit or "").upper(),
+                (state or "").upper(), normalize.clean_text(county).upper())
+
+    def _find(self, listing) -> tuple:
+        """``(key, entry)`` for a listing, entry None if it is unknown.
+
+        A ZIP-less row whose own key is unknown falls back to the one entry
+        with the same street, unit, state and county. Seen live: 4313
+        Mannington Dr shipped once with a ZIP borrowed from LOGS; when LOGS
+        later moved the sale date, Better Choice's ZIP-less row no longer
+        merged with it and came back as a brand new lead. Two or more matches
+        is ambiguous and stays unknown.
+        """
+        key = self.key(listing)
+        entry = self.entries.get(key)
+        if entry is not None or normalize.zip5(listing.zip) or not listing.county:
+            return key, entry
+        want = self._place(listing.street, listing.unit, listing.state, listing.county)
+        hits = [(k, e) for k, e in self.entries.items()
+                if self._place(e.get("street"), e.get("unit"), e.get("state"),
+                               e.get("county")) == want]
+        return hits[0] if len(hits) == 1 else (key, None)
+
     def classify(self, listing, *, today: date) -> Verdict:
         """Decide what one listing is, without recording anything."""
-        entry = self.entries.get(self.key(listing))
+        entry = self._find(listing)[1]
         if entry is None:
             return Verdict(NEW, listing)
 
@@ -129,12 +155,16 @@ class Ledger:
                 last_seen,
             )
 
+        # A sale date this house has never had before, later OR earlier, is a
+        # change and ships as a new lead (Fardeen, 2026-10-14). A date already
+        # on record does not: two publishers disagreeing about one postponement
+        # (4313 Mannington Dr, LOGS 12-03 vs Better Choice 10-22) is not news.
         previous = _parse(entry.get("latest_sale_date"))
-        if listing.sale_date and previous and listing.sale_date > previous:
+        known_dates = set(entry.get("sale_dates") or [])
+        if listing.sale_date and known_dates and _iso(listing.sale_date) not in known_dates:
             return Verdict(
                 RESCHEDULED, listing,
-                f"the sale moved from {previous} to {listing.sale_date}; the "
-                f"owner has not changed, so the contact was already bought",
+                f"the sale moved from {previous} to {listing.sale_date}",
                 previous,
             )
 
@@ -146,8 +176,7 @@ class Ledger:
 
     def record(self, listing, verdict: Verdict, *, run_date: str) -> None:
         """Commit one listing. Only ever called after its CSV is written."""
-        key = self.key(listing)
-        entry = self.entries.get(key)
+        key, entry = self._find(listing)
         if entry is None:
             entry = {
                 "street": listing.street, "unit": listing.unit,
@@ -165,7 +194,7 @@ class Ledger:
                 "previous_last_seen": _iso(verdict.previous_date),
             })
             entry["emitted_run"] = run_date
-        elif verdict.kind == NEW:
+        elif verdict.kind == NEW or verdict.shipped:
             entry["emitted_run"] = run_date
 
         entry["last_seen"] = run_date
@@ -215,7 +244,7 @@ class Ledger:
 
 
 def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
-          reemit_rescheduled: bool = False, unverified: dict = None) -> tuple:
+          reemit_rescheduled: bool = True, unverified: dict = None) -> tuple:
     """Split merged listings into what ships and what does not.
 
     Returns ``(to_ship, stats)``. Nothing is recorded here -- the caller writes
@@ -283,8 +312,11 @@ def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
             stats.updates.append(_update_row(listing, verdict, "sale date moved"))
             verdicts.append((listing, verdict))
             if reemit_rescheduled:
+                verdict.shipped = True
                 to_ship.append(listing)
                 shipped_this_run[key] = listing
+                if flagged:
+                    stats.flagged += 1
             else:
                 stats.suppressed.append(_suppressed_row(listing, verdict, key))
             continue

@@ -197,28 +197,52 @@ def test_a_second_run_ships_nothing():
     assert stats2.suppressed and "first seen" in stats2.suppressed[0]["Reason"]
 
 
-def test_a_postponed_sale_is_an_update_not_a_new_lead():
+def test_a_changed_sale_date_ships_again_once():
+    """Fardeen, 2026-10-14: a new sale date is a new listing, later or earlier."""
     book = _ledger()
     _s, _st, v = ledger_mod.apply(book, [L(sale_date=date(2026, 10, 15))],
                                   today=TODAY, run_date="2026-09-22")
     ledger_mod.commit(book, v, run_date="2026-09-22")
+
+    ship, stats, v = ledger_mod.apply(book, [L(sale_date=date(2026, 11, 12))],
+                                      today=TODAY, run_date="2026-09-24")
+    assert len(ship) == 1 and stats.rescheduled == 1
+    assert stats.updates and stats.updates[0]["New Sale Date"] == date(2026, 11, 12)
+    ledger_mod.commit(book, v, run_date="2026-09-24")
+    assert next(iter(book.entries.values()))["emitted_run"] == "2026-09-24"
 
     ship, stats, _ = ledger_mod.apply(book, [L(sale_date=date(2026, 11, 12))],
-                                      today=TODAY, run_date="2026-09-24")
-    assert ship == [], "the owner has not changed; the contact was already bought"
-    assert stats.rescheduled == 1
-    assert stats.updates and stats.updates[0]["New Sale Date"] == date(2026, 11, 12)
+                                      today=TODAY, run_date="2026-09-25")
+    assert ship == [] and stats.known == 1, "the same new date ships only once"
+
+    ship, _, _ = ledger_mod.apply(book, [L(sale_date=date(2026, 10, 1))],
+                                  today=TODAY, run_date="2026-09-25")
+    assert len(ship) == 1, "an earlier date is a change too"
 
 
-def test_reemit_rescheduled_overrides_it():
+def test_a_sale_date_already_on_record_is_not_a_change():
+    """Two publishers disagreeing about one postponement is not news."""
     book = _ledger()
     _s, _st, v = ledger_mod.apply(book, [L(sale_date=date(2026, 10, 15))],
                                   today=TODAY, run_date="2026-09-22")
     ledger_mod.commit(book, v, run_date="2026-09-22")
-    ship, _stats, _ = ledger_mod.apply(book, [L(sale_date=date(2026, 11, 12))],
-                                       today=TODAY, run_date="2026-09-24",
-                                       reemit_rescheduled=True)
-    assert len(ship) == 1
+    _s, _st, v = ledger_mod.apply(book, [L(sale_date=date(2026, 11, 12))],
+                                  today=TODAY, run_date="2026-09-23")
+    ledger_mod.commit(book, v, run_date="2026-09-23")
+    ship, stats, _ = ledger_mod.apply(book, [L(sale_date=date(2026, 10, 15))],
+                                      today=TODAY, run_date="2026-09-24")
+    assert ship == [] and stats.known == 1
+
+
+def test_skip_rescheduled_holds_them_back():
+    book = _ledger()
+    _s, _st, v = ledger_mod.apply(book, [L(sale_date=date(2026, 10, 15))],
+                                  today=TODAY, run_date="2026-09-22")
+    ledger_mod.commit(book, v, run_date="2026-09-22")
+    ship, stats, _ = ledger_mod.apply(book, [L(sale_date=date(2026, 11, 12))],
+                                      today=TODAY, run_date="2026-09-24",
+                                      reemit_rescheduled=False)
+    assert ship == [] and stats.rescheduled == 1
 
 
 def test_a_long_gone_property_reopens_as_new():
@@ -268,6 +292,37 @@ def test_an_unverified_address_ships_flagged_and_only_once():
         unverified={id(again): "no ZIP code"},
     )
     assert ship == [] and stats.flagged == 0 and stats.known == 1
+
+
+def test_a_zipless_row_finds_the_house_already_shipped_with_a_zip():
+    """4313 Mannington Dr: shipped once with a ZIP borrowed in the merge, then
+    the ZIP-less publisher's row stopped merging when the other firm moved the
+    sale date. It is the same house and must not ship again."""
+    book = _ledger()
+    first = L(street="4313 Mannington Dr", zip="37917", state="TN", county="Knox")
+    _, _, verdicts = ledger_mod.apply(book, [first], today=TODAY, run_date="2026-09-22")
+    ledger_mod.commit(book, verdicts, run_date="2026-09-22")
+
+    bare = L(street="4313 Mannington Drive", zip="", city="", state="TN", county="Knox")
+    ship, stats, verdicts = ledger_mod.apply(book, [bare], today=TODAY, run_date="2026-09-24")
+    assert ship == [] and stats.known == 1
+    ledger_mod.commit(book, verdicts, run_date="2026-09-24")
+    assert len(book.entries) == 1
+
+    elsewhere = L(street="4313 Mannington Dr", zip="", state="TN", county="Shelby")
+    ship, _, _ = ledger_mod.apply(book, [elsewhere], today=TODAY, run_date="2026-09-24")
+    assert ship == [elsewhere]
+
+
+def test_a_zipless_row_matching_two_houses_stays_new():
+    book = _ledger()
+    rows = [L(street="9 Oak St", zip="37917", state="TN", county="Knox"),
+            L(street="9 Oak St", zip="37918", state="TN", county="Knox")]
+    _, _, verdicts = ledger_mod.apply(book, rows, today=TODAY, run_date="2026-09-22")
+    ledger_mod.commit(book, verdicts, run_date="2026-09-22")
+    bare = L(street="9 Oak St", zip="", state="TN", county="Knox")
+    ship, _, _ = ledger_mod.apply(book, [bare], today=TODAY, run_date="2026-09-24")
+    assert ship == [bare]
 
 
 def test_a_zipless_key_is_scoped_to_state_and_county():

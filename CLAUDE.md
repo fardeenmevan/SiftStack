@@ -1555,8 +1555,13 @@ file is wrong" is a different operator action from "a source is down".
 
 **The ledger keys on the PROPERTY, never the case number** -- eight publishers
 control their own numbering and any one renumbering would make all its listings
-look new at once. A postponed sale is therefore an update, not a new lead: the
-owner has not changed so the contact was already bought. An entry unseen for
+look new at once. **A changed sale date ships again as a new lead** (Fardeen,
+2026-10-14; it used to be suppressed as an update): any date the house has
+never had before, later or earlier, ships once, and `--skip-rescheduled` turns
+that off. A date already on record does not, so two publishers disagreeing
+about one postponement is not news. A ZIP-less row also matches a house
+already shipped with a ZIP on the same street, state and county, when exactly
+one does (4313 Mannington Dr came back as "new" without it). An entry unseen for
 `EPISODE_GAP_DAYS` (270) **reopens as new**, because a house foreclosing again two
 years later is a fresh lead and a permanent memory would blind the operator to
 repeat distress. Every suppression is written to `_suppressed.csv`. The ledger is

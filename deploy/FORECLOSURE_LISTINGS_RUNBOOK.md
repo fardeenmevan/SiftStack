@@ -43,7 +43,7 @@ file per state per day. Upload it once the day's last run has finished.
 | `--lead-days 7` | keep sales at least this many days out, no end date |
 | `--dry-run` | fetch and parse, print the summary, write no CSVs |
 | `--replay 2026-09-22` | re-parse that run's saved bytes, no network |
-| `--reemit-rescheduled` | also ship properties whose sale date moved |
+| `--skip-rescheduled` | do not ship properties whose sale date changed (by default a new sale date ships as a new listing) |
 | `--proxy` | route fetches through the configured proxy |
 | `--refresh-powerbi` | open a visible browser to re-read the LOGS Power BI key (see below) |
 | `--doctor` | check wiring, scrape nothing; add `--state TN` to check Tennessee |

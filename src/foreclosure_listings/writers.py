@@ -241,8 +241,8 @@ def summary_text(run, *, lead_days: int, window_start) -> str:
         lines.append("Skip-trace file")
         lines.append(
             f"  {d.get('shipped', 0)} new  ({d.get('new', 0)} first seen, "
-            f"{d.get('reopened', 0)} reopened)   "
-            f"{d.get('known', 0)} already known, {d.get('rescheduled', 0)} rescheduled, "
+            f"{d.get('reopened', 0)} reopened, {d.get('rescheduled', 0)} sale date changed)   "
+            f"{d.get('known', 0)} already known, "
             f"{d.get('second_events', 0)} second sale dates"
         )
         lines.append(
