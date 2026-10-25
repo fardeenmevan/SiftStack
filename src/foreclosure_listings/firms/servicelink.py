@@ -66,8 +66,11 @@ KNOWN_STATUSES = {
     "Auctioned - Reverted to Beneficiary",
 }
 
+# foreclosureAttorneyReference (the case number) is not required: MA records
+# started arriving without it on 2026-10-25, and a blank case number still
+# ships a usable lead.
 EXPECTED_FIELDS = ("foreclosureSaleDate", "foreclosureSaleStatusWebsite",
-                   "propertyInfo", "canonicalUrl", "foreclosureAttorneyReference")
+                   "propertyInfo", "canonicalUrl")
 EXPECTED_PROPERTY_FIELDS = ("address", "city", "state", "postalCode", "county")
 
 WINDOW_DAYS = 30
