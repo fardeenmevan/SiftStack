@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config  # noqa: E402
 from foreclosure_listings import (  # noqa: E402
     dedupe,
+    external_seen,
     ledger as ledger_mod,
     normalize,
     registry,
@@ -312,9 +313,12 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
             unverified[id(listing)] = reason
 
     book = ledger_mod.Ledger(ledger_mod.default_path())
+    # What auction.com / Xome already delivered through the Auction-Pipeline.
+    external = external_seen.load(state)
     to_ship, lstats, verdicts = ledger_mod.apply(
         book, merged, today=today, run_date=run_date,
         reemit_rescheduled=reemit_rescheduled, unverified=unverified,
+        external=external,
     )
 
     path = writers.write_skiptrace_csv(to_ship, out_dir, state, run_date, common,
@@ -347,6 +351,9 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         "known": lstats.known,
         "rescheduled": lstats.rescheduled,
         "second_events": lstats.second_events,
+        "external": lstats.external,
+        "external_loaded": dict(external.loaded),
+        "external_problems": list(external.problems),
         "flagged": lstats.flagged,
         "shipped": len(to_ship),
         "ledger_entries": len(book.entries),

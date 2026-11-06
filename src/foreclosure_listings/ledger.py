@@ -52,6 +52,9 @@ KNOWN = "known"
 RESCHEDULED = "rescheduled"
 REOPENED = "reopened"
 SECOND_EVENT = "second_event"
+# Already delivered by the Auction-Pipeline (auction.com / Xome) with the
+# same sale date. See external_seen.py.
+EXTERNAL = "external"
 
 
 @dataclass
@@ -70,6 +73,7 @@ class LedgerStats:
     rescheduled: int = 0
     reopened: int = 0
     second_events: int = 0
+    external: int = 0         # already sent by auction.com / Xome
     flagged: int = 0          # shipped, but the address needs a human look
     entries: int = 0
     suppressed: list = field(default_factory=list)
@@ -182,7 +186,9 @@ class Ledger:
                 "street": listing.street, "unit": listing.unit,
                 "city": listing.city, "state": listing.state, "zip": listing.zip,
                 "county": listing.county,
-                "first_seen": run_date, "emitted_run": run_date,
+                "first_seen": run_date,
+                # Delivered by the other system, never by this one.
+                "emitted_run": None if verdict.kind == EXTERNAL else run_date,
                 "latest_sale_date": _iso(listing.sale_date),
                 "sale_dates": [], "sources": [], "case_numbers": [], "episodes": [],
             }
@@ -196,6 +202,8 @@ class Ledger:
             entry["emitted_run"] = run_date
         elif verdict.kind == NEW or verdict.shipped:
             entry["emitted_run"] = run_date
+        elif verdict.kind == EXTERNAL:
+            entry["external"] = verdict.reason
 
         entry["last_seen"] = run_date
         sale = _iso(listing.sale_date)
@@ -244,7 +252,8 @@ class Ledger:
 
 
 def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
-          reemit_rescheduled: bool = True, unverified: dict = None) -> tuple:
+          reemit_rescheduled: bool = True, unverified: dict = None,
+          external=None) -> tuple:
     """Split merged listings into what ships and what does not.
 
     Returns ``(to_ship, stats)``. Nothing is recorded here -- the caller writes
@@ -294,6 +303,24 @@ def apply(ledger: Ledger, listings: list, *, today: date, run_date: str,
         flagged = bool(unverified.get(id(listing), ""))
 
         verdict = ledger.classify(listing, today=today)
+
+        # Something about to ship that the Auction-Pipeline already sent with
+        # this same sale date is the same owner bought twice. Checked only on
+        # what would ship: a KNOWN house is suppressed either way.
+        would_ship = verdict.kind in (NEW, REOPENED) or (
+            verdict.kind == RESCHEDULED and reemit_rescheduled)
+        hit = external.match(listing) if (external is not None and would_ship) else None
+        if hit is not None:
+            ext = Verdict(EXTERNAL, listing,
+                          f"already on {hit.source} with the same sale date "
+                          f"(first seen there {hit.first_seen or 'unknown'}) "
+                          f"{hit.url}".strip(),
+                          verdict.previous_date)
+            stats.external += 1
+            verdicts.append((listing, ext))
+            stats.suppressed.append(_suppressed_row(listing, ext, key))
+            continue
+
         if verdict.kind in (NEW, REOPENED):
             to_ship.append(listing)
             shipped_this_run[key] = listing

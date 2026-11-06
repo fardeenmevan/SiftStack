@@ -1836,3 +1836,21 @@ a clean Notes plus `Review Reason` as a seventh column (Fardeen, 2026-10-13: the
 reason must not sit inside Notes there). Only this run's shipped rows are added, keyed by street + ZIP +
 state across BOTH files, so a re-run never duplicates and never overwrites the
 operator's fixes in the review file. Written before the ledger commit.
+
+## Foreclosure Listings: one-way link to the Auction-Pipeline (2026-11-06)
+
+Fardeen also runs `C:\Work\Auction-Pipeline` (auction.com + Xome + ParcelFair ->
+its own skip-trace file). `src/foreclosure_listings/external_seen.py` reads the
+two scrapers' dedupe DBs READ-ONLY (`auction-tracker.db` `seen_listings`,
+`xome_tracker.db` `seen`; override with `AUCTION_COM_TRACKER_DB` /
+`XOME_TRACKER_DB`) and `ledger.apply(external=)` suppresses any house about to
+ship that either one already holds with the SAME sale date (verdict `external`,
+reason + listing URL in `_suppressed.csv`, ledger entry `emitted_run: null`). A
+different date still ships, per the reschedule rule. Match is street + ZIP, or
+street + state + county without a ZIP; a unit must match exactly. Measured when
+built: 1,224 of 3,026 AL/TN/MA ledger properties were on one of those sites with
+the same date, 18 of 66 rows in that day's file. One-way by choice: the
+Auction-Pipeline does not learn what this pipeline shipped. "Seen" there means
+the scraper returned it, not that the pipeline shipped it. A missing DB never
+fails the run; the summary prints `! ... duplicates are NOT being removed`.
+Tests: `tests/test_foreclosure_listings_external.py` (10, temp DBs only).

@@ -245,6 +245,14 @@ def summary_text(run, *, lead_days: int, window_start) -> str:
             f"{d.get('known', 0)} already known, "
             f"{d.get('second_events', 0)} second sale dates"
         )
+        loaded = d.get("external_loaded") or {}
+        lines.append(
+            f"  {d.get('external', 0)} already sent by auction.com/Xome "
+            f"(checked against "
+            + (", ".join(f"{k} {v}" for k, v in loaded.items()) or "nothing")
+            + " rows)")
+        for problem in d.get("external_problems") or []:
+            lines.append(f"  ! {problem}")
         lines.append(
             f"  {d.get('listings_in', 0)} listings -> {d.get('properties', 0)} "
             f"properties ({d.get('merged_groups', 0)} merged across sources), "
