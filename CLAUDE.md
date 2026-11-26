@@ -1854,3 +1854,13 @@ Auction-Pipeline does not learn what this pipeline shipped. "Seen" there means
 the scraper returned it, not that the pipeline shipped it. A missing DB never
 fails the run; the summary prints `! ... duplicates are NOT being removed`.
 Tests: `tests/test_foreclosure_listings_external.py` (10, temp DBs only).
+
+## Auction List -> SiftMap Import (daily, manual upload)
+
+`src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.
+
+```bash
+python src/sift_address_check.py "C:/Users/farde/Downloads/PF Xome Auction-com List 11-26-2026_SkipTrace.csv"
+python src/sift_address_learn.py --learn "C:/Users/farde/Downloads/PF Xome Auction-com List 11-26-2026_Sift.csv"
+python src/sift_address_learn.py --check
+```
