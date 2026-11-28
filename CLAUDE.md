@@ -1901,6 +1901,12 @@ shipped 0. `run.py --state FL`, runbook section "Florida, county by county".
   and writes `<base>_Already_In_Sift.csv` from SiftMap's free `in_my_account` flag. Join the
   APNs from the snapshots + `_state/siftmap_cache.json` into the input first; address-only
   matching of 2,118 rows took over an hour.
+- **A full Florida fetch is 24 minutes, not 92 (`--workers`, default 4 for FL, 1 elsewhere).**
+  Measured 2026-11-28 on all 47 sources: 92 min serial vs 24m05s at 4 workers, identical rows
+  on every county, no 429/403/retry. Each source gets its own `HttpTransport` (the RealAuction
+  sites are stateful per session); browser sources stay serial; results are consumed in spec
+  order so files and ledger match a serial run. Other states stay at 1 until measured the same
+  way (`DEFAULT_WORKERS` in `run.py`). The SiftMap parcel stage is separate and cached.
 
 ## Auction List -> SiftMap Import (daily, manual upload)
 

@@ -24,10 +24,12 @@ on exactly that reasoning.
 """
 
 import argparse
+import dataclasses
 import logging
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 # Run as a script from the repo root: put src/ on the path the way every other
@@ -417,10 +419,15 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
 # ── the run ────────────────────────────────────────────────────────────
 
 
+# Per-state default for --workers. Only states whose parallel fetch has been measured
+# against a serial run (same rows, no throttling) get more than one.
+DEFAULT_WORKERS = {"FL": 4}
+
+
 def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         dry_run: bool = False, replay: str = "", use_proxy: bool = False,
         max_pages: int = 50, reemit_rescheduled: bool = True,
-        verify_all: bool = False) -> RunResult:
+        verify_all: bool = False, workers: int = 1) -> RunResult:
     run_date = replay or config.run_date()
     today = datetime.strptime(config.run_date(), "%Y-%m-%d").date()
     window_start = today + timedelta(days=lead_days)
@@ -475,6 +482,27 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
 
     all_rejects, all_filtered, kept = [], [], []
 
+    # Optional parallel fetch. Each source gets its OWN HttpTransport (own session,
+    # own cookies, own pacing clock): the RealAuction sites are stateful (preview a
+    # date, then load it on the same cookies) and a shared session would cross the
+    # streams. Sources that need the shared browser run serially, after. Results are
+    # collected here and then consumed in spec order below, so the summary, the
+    # ledger and every file are identical to a serial run.
+    prefetched = {}
+    if workers > 1:
+        pool_specs = [sp for sp in specs if sp.enabled and sp.transport != "playwright"]
+
+        def _worker(sp):
+            sctx = dataclasses.replace(
+                ctx, http=transports.HttpTransport(proxy_url=proxy_url))
+            logger.info("-> %s", sp.name)
+            return sp.key, _run_source(sp, sctx, out_dir, replay=replay, dry_run=dry_run)
+
+        logger.info("fetching %d source(s), %d at a time", len(pool_specs), workers)
+        with ThreadPoolExecutor(workers) as pool:
+            for key, res in pool.map(_worker, pool_specs):
+                prefetched[key] = res
+
     for spec in specs:
         if not spec.enabled:
             result.sources.append(SourceResult(
@@ -483,10 +511,13 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
             ))
             continue
 
-        logger.info("-> %s", spec.name)
-        sr, outcome, integrity = _run_source(
-            spec, ctx, out_dir, replay=replay, dry_run=dry_run
-        )
+        if spec.key in prefetched:
+            sr, outcome, integrity = prefetched[spec.key]
+        else:
+            logger.info("-> %s", spec.name)
+            sr, outcome, integrity = _run_source(
+                spec, ctx, out_dir, replay=replay, dry_run=dry_run
+            )
         result.sources.append(sr)
         result.integrity_errors.extend(integrity)
         if outcome is not None:
@@ -661,6 +692,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fetch and parse, print the summary, write no CSVs")
     p.add_argument("--proxy", action="store_true",
                    help="route fetches through the configured proxy")
+    p.add_argument("--workers", type=int, default=0,
+                   help="fetch this many sources at once. Default 0 = automatic: 4 for "
+                        "Florida (47 independent county sites; 4 at a time measured 24 min "
+                        "against 92 serial, identical rows, no throttling) and 1 for every "
+                        "other state. Each source keeps its own session; browser sources "
+                        "stay serial. Pass 1 to force one at a time")
     p.add_argument("--max-pages", type=int, default=50,
                    help="runaway guard on pagination loops (default 50)")
     p.add_argument("--skip-rescheduled", action="store_true",
@@ -710,6 +747,7 @@ def main(argv=None) -> int:
             dry_run=args.dry_run, replay=args.replay, use_proxy=args.proxy,
             max_pages=args.max_pages, reemit_rescheduled=not args.skip_rescheduled,
             verify_all=args.verify_all,
+            workers=args.workers if args.workers > 0 else DEFAULT_WORKERS.get(state.upper(), 1),
         )
         codes.append(result.exit_code())
         if result.config_error:
