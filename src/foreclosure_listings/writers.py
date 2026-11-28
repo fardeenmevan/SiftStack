@@ -259,6 +259,23 @@ def summary_text(run, *, lead_days: int, window_start) -> str:
             f"{d.get('flagged', 0)} flagged for address review "
             f"(top of the file, Notes starts {REVIEW_PREFIX})"
         )
+        sf = d.get("siftmap") or {}
+        if sf and not sf.get("skipped"):
+            lines.append(
+                f"  siftmap: {sf.get('matched', 0)} of {sf.get('candidates', 0)} parcels matched "
+                f"({sf.get('looked_up', 0)} live, {sf.get('cached', 0)} cached); "
+                f"{sf.get('land_dropped', 0)} land dropped, {sf.get('filled', 0)} street-less resolved, "
+                f"{sf.get('unresolved_dropped', 0)} street-less dropped, "
+                f"{sf.get('canonical', 0)} addresses shipped in SiftMap's spelling")
+            if sf.get("house_number_differs"):
+                lines.append(f"  ! {sf['house_number_differs']} parcel(s) have a different house "
+                             f"number in SiftMap than the county published (same parcel; SiftMap's "
+                             f"ships, both are in the Warnings column of the source CSV)")
+            if sf.get("unavailable"):
+                lines.append(f"  ! SiftMap did not answer for {sf.get('errors', 0)} parcel(s): "
+                             f"{sf.get('held', 0)} listing(s) are HELD (not shipped, not recorded in "
+                             f"the ledger) and are checked again next run. "
+                             f"{(sf.get('notes') or [''])[0]}")
         sm = d.get("smarty") or {}
         if sm.get("no_credentials"):
             lines.append("  ! Smarty is not configured, so ZIP and county could "
@@ -624,7 +641,7 @@ def check_skiptrace_csv(path: Path, state, *, expected_rows: int,
         if not _re.fullmatch(r"\d{5}", zipcode.strip()) and not (
                 is_flagged and not zipcode.strip()):
             problems.append(f"{where}: Property Zip Code {zipcode!r} is not 5 digits")
-        if not _re.match(r"^.+ Count(y|ies), [A-Z]{2} Foreclosure Sale "
+        if not _re.match(r"^.+ Count(y|ies), [A-Z]{2} (Foreclosure|Tax Deed) Sale "
                          r"\d{2}-\d{2}-\d{4}", note.strip()):
             problems.append(f"{where}: Notes does not match the agreed form: {note!r}")
 

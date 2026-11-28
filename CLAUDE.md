@@ -1855,6 +1855,53 @@ the scraper returned it, not that the pipeline shipped it. A missing DB never
 fails the run; the summary prints `! ... duplicates are NOT being removed`.
 Tests: `tests/test_foreclosure_listings_external.py` (10, temp DBs only).
 
+## Foreclosure Listings: Florida, county by county (2026-11-28)
+
+Fourth state pack, `states/fl/`, built one county at a time on the shared
+`firms/realauction.py` (Florida clerks run RealForeclose/RealTaxDeed). **Miami-Dade
+is live**: first dry run 317 items -> 77 kept, 0 rejected, 240 filtered, exit 0; a
+full replay shipped 74 new + 3 already sent by auction.com/Xome, and a second replay
+shipped 0. `run.py --state FL`, runbook section "Florida, county by county".
+
+- **`miami-dade.realforeclose.com` and `miami-dade.realtaxdeed.com` are one backend**
+  (identical calendars and item ids, FC and TD mixed on both), so one host is fetched
+  and the other's calendar is compared as a tripwire. Verify per county before adding it.
+- **The clerk publishes the address ~3-4 weeks before the sale.** 236 of 310
+  foreclosures were case-number only; they are FILTERED ("no address yet"), never
+  rejected (the reject rate is the shape alarm), and ship when the address appears.
+- Items load from a stateful `FNC=LOAD` call (preview the date first, same cookies),
+  10 per page, page N = `bypassPage=N`, last page repeats. The calendar's active count
+  is the completeness assertion (matched on all 15 dates).
+- **Tax deed rows say "Tax Deed Sale" in Notes** (`Listing.sale_type`; the file self-check
+  accepts both wordings). **Every row's URL is the realtaxdeed sale-date page**
+  (`miami-dade.realtaxdeed.com/index.cfm?zaction=AUCTION&Zmethod=PREVIEW&AUCTIONDATE=...`).
+- **SiftMap parcel check (`siftmap_resolve.py`, Fardeen 2026-11-28).** Of 77 addressed rows
+  only 12 matched SiftMap by plain address (the county omits the USPS ordinal "87th", uses a
+  municipality for the city, writes units differently) but ALL 77 matched by parcel. So the
+  parcel is the key: land is dropped on SiftMap's `property_type` (3 of 77 were land WITH house
+  numbers; `structure_type` is the wrong field), street-less parcels are resolved or dropped as
+  likely land (the 3 parcel-only tax deeds are not in SiftMap), and the shipped address is
+  SiftMap's own string: 64 of 64 shipped rows then match SiftMap by plain address. It is applied
+  to COPIES after the ledger decides, because the first version mutated the ledger's objects and
+  29 of 77 re-shipped as new. An unanswered SiftMap call is never cached or read as "no".
+- Fardeen declined suppressing against `C:\Work\FL-Auction-Ledger\fl_ledger.db` (a one-time
+  hand-fed list); only new listings from here on. 39 offline tests:
+  `tests/test_foreclosure_listings_fl.py` + `..._siftmap.py`.
+- **Grew to 47 sources (2026-11-28): 46 RealAuction counties plus Citrus foreclosures via
+  Bid4Assets** (public calendar + `/auction/index/{id}` pages, no login needed). The firm is
+  multi-host: each county names its own `fc_host` / `td_host` and they are usually SEPARATE
+  backends (only Miami-Dade mirrors; `mirror: True` there). Orange's foreclosure host uses a
+  div layout with no Auction Type row. Small counties set `may_be_empty` so a quiet calendar
+  passes while a broken page still fails (`calendar_ok`). Verified: 47 of 47 ok, 2,352
+  properties, first real ship 2,030 new (28 held for review) + the Lake clerk-calendar rows.
+- **A parcel SiftMap could not check is HELD, never shipped or ledgered** (the first pass
+  shipped 828 unchecked parcels and the ledger then remembered them). Lookup budget is 25
+  min, `SIFTMAP_BUDGET_MINUTES` overrides; results are cached per (state, county, apn).
+- **Import check is APN-first.** `sift_address_check.py` takes `--name` for the output base
+  and writes `<base>_Already_In_Sift.csv` from SiftMap's free `in_my_account` flag. Join the
+  APNs from the snapshots + `_state/siftmap_cache.json` into the input first; address-only
+  matching of 2,118 rows took over an hour.
+
 ## Auction List -> SiftMap Import (daily, manual upload)
 
 `src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.

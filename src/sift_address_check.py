@@ -315,12 +315,13 @@ def process(i, r):
                "Property Zip Code": ca["postal_code"], "Owner First Name": f, "Owner Last Name": l,
                "Mailing Street": mail.get("street", ""), "Mailing City": mail.get("city", ""), "Mailing State": mail.get("state", ""),
                "Mailing Zip Code": mail.get("postal_code", ""), "APN": final_apn(r.get("APN"), d.get("apn")),
-               "Foreclosure Case Number": r.get("Foreclosure Case Number", "")}, how
+               "Foreclosure Case Number": r.get("Foreclosure Case Number", ""),
+               "_in_account": bool(c.get("in_my_account"))}, how
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src"); ap.add_argument("--out", default=os.path.join(ROOT, "output", "Sift_Imports"))
-    ap.add_argument("--date"); ap.add_argument("--workers", type=int, default=3); ap.add_argument("--limit", type=int)
+    ap.add_argument("--date"); ap.add_argument("--name", help="output base name (default: PF Xome Auction-com List <date>)"); ap.add_argument("--workers", type=int, default=3); ap.add_argument("--limit", type=int)
     a = ap.parse_args()
     date = a.date or (re.search(r"(\d{2}-\d{2}-\d{4})", os.path.basename(a.src)) or [None, time.strftime("%m-%d-%Y")])[1]
     rows = list(csv.DictReader(open(a.src, encoding="utf-8-sig")))[: a.limit]
@@ -335,14 +336,24 @@ def main():
     with ThreadPoolExecutor(a.workers) as ex:
         for i, ok, info in ex.map(run, enumerate(rows)): res[i] = (ok, info)
     good = [res[i][0] for i in range(len(rows)) if res[i][0]]
+    # SiftMap already says whether the property is in the account (free, from the autocomplete hit).
+    # The import file keeps its columns; the flag goes to a sidecar so "how many are new" is answerable.
+    in_acct = [dict(g) for g in good if g.get("_in_account")]
+    for g in good + in_acct:
+        g.pop("_in_account", None)
     bad = [{**rows[i], "Review Reason": "; ".join(res[i][1])} for i in range(len(rows)) if not res[i][0]]
     os.makedirs(a.out, exist_ok=True)
-    base = "PF Xome Auction-com List %s" % date
+    base = a.name or "PF Xome Auction-com List %s" % date
     p1, p2 = os.path.join(a.out, base + "_Sift_Import.csv"), os.path.join(a.out, base + "_Need_Review.csv")
     with open(p1, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, COLS); w.writeheader(); w.writerows(good)
     with open(p2, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, list(rows[0].keys()) + ["Review Reason"]); w.writeheader(); w.writerows(bad)
+    p3 = os.path.join(a.out, base + "_Already_In_Sift.csv")
+    with open(p3, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, COLS); w.writeheader(); w.writerows(in_acct)
+    print("already in the Sift account: %d of %d imported  (new to the account: %d)"
+          % (len(in_acct), len(good), len(good) - len(in_acct)))
     back = list(csv.DictReader(open(p1, encoding="utf-8")))
     fails = [b for b in back if not (b["Property Street"] and b["Property City"] and re.fullmatch(r"\d{5}", b["Property Zip Code"]) and (b["Owner First Name"] or b["Owner Last Name"]))]
     assert len(back) + len(bad) == len(rows), "row count mismatch"

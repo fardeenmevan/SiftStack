@@ -77,6 +77,12 @@ class SourceSpec:
     # applies the lead window itself so exactly one place decides it.
     supports_server_date_filter: bool = False
 
+    # True when "no rows at all" can be the honest answer: a small county that
+    # simply has no sale scheduled. The doctrine is that a source returning
+    # nothing has failed, so this is opt-in, and the adapter must itself prove
+    # the page was read (the realauction calendar checks its day cells exist).
+    may_be_empty: bool = False
+
     enabled: bool = True
     # Why a source is off. Reported in every run summary so an outstanding gap
     # (e.g. "awaiting DevTools capture") cannot be quietly forgotten.
@@ -150,10 +156,16 @@ class Listing:
     sale_time: str = ""
     place_of_sale: str = ""
     listing_url: str = ""          # per-listing page, when the site publishes one
+    # What the sale IS, when it is not the default "Foreclosure Sale" (a county
+    # clerk also sells tax deeds). Read by notes.build_note.
+    sale_type: str = ""
 
     # Provenance
     raw: dict = field(default_factory=dict)
     smarty: dict = field(default_factory=dict)     # dpv_match_code, county_name, plus4, lat/lon
+    # SiftMap's record for this listing's parcel (street, city, zip, structure
+    # type), attached by siftmap_resolve when the parcel number matched.
+    siftmap: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     # Why this listing was deliberately not shipped. Set when it goes into
     # ParseOutcome.filtered. Usually the date window, but a source can also

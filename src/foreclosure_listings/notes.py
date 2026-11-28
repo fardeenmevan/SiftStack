@@ -5,7 +5,8 @@ The specified form, exactly:
     Jefferson County, AL Foreclosure Sale 11-20-2026, Auction URL
     xome.com/auctions/805-Lance-Blvd-Birmingham-AL-35206-426028858
 
-County name, state, the literal "Foreclosure Sale", the sale date as
+County name, state, the literal "Foreclosure Sale" (or "Tax Deed Sale" for a
+county clerk's tax deed auction, which sets ``Listing.sale_type``), the sale date as
 MM-DD-YYYY, then the listing URL **with the scheme stripped**, matching the
 example this was specified against.
 
@@ -20,6 +21,7 @@ import re
 from foreclosure_listings import normalize
 
 SALE_TYPE = "Foreclosure Sale"
+TAX_DEED_SALE_TYPE = "Tax Deed Sale"
 
 
 def strip_scheme(url: str) -> str:
@@ -49,7 +51,7 @@ def build_note(listing, *, common_url: str = "") -> str:
     head = f"{county}, {state}".strip().strip(",") if (county or state) else ""
 
     date_text = normalize.fmt_date_notes(listing.sale_date)
-    middle = f"{SALE_TYPE} {date_text}".strip()
+    middle = f"{getattr(listing, 'sale_type', '') or SALE_TYPE} {date_text}".strip()
 
     url = strip_scheme(listing.listing_url or common_url)
 

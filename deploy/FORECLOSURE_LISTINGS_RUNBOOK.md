@@ -295,3 +295,90 @@ typed `SALE_DATE` is the CURRENT date, case number is `CASE_FILE_NUMB`, no bid.
 `ON TERMINAL HOLD` and "Cancelled" are filtered; `DELAYED` (postponed) ships
 with a warning. logs.com served this page without a Cloudflare challenge on
 2026-10-13; if it starts challenging, `--state MA --refresh-powerbi`.
+
+## Florida, county by county (2026-11-28)
+
+`states/fl/` is built one county at a time. Florida clerks run their online sales on
+one platform (RealAuction: `<county>.realforeclose.com` + `<county>.realtaxdeed.com`),
+so a county is a ten-line wrapper over `firms/realauction.py`. **Miami-Dade is live;
+the next county is a new `SourceSpec` plus a wrapper like `sources/miami_dade.py`.**
+
+```bash
+python src/foreclosure_listings/run.py --state FL --dry-run     # fetch + judge, write nothing, ledger untouched
+python src/foreclosure_listings/run.py --state FL               # the real run (about 3.5 minutes, paced)
+python tests/test_foreclosure_listings_fl.py                    # 27 tests, no network
+python tests/test_foreclosure_listings_siftmap.py               # 12 tests, no network
+```
+
+**Both Miami-Dade hostnames are ONE backend, so only one is fetched.** Verified
+2026-11-28: the two calendars are identical (Foreclosure and Tax Deed mixed on both),
+and the same date returns the same item ids from either host. The taxdeed calendar is
+still pulled and compared on every run; if the two ever disagree the run fails with
+"no longer agree", because that is the day half the sales would go missing. Verify
+this per county before registering it, since another county may split them.
+
+**The clerk publishes the address 3-4 weeks before the sale.** On the first run 236 of
+310 foreclosures were a case number only (empty parcel, no address), every one on a
+sale date more than five weeks out; everything through 18 days out had an address.
+Those go to `_filtered.csv` as "no address yet", not to rejects, and the ledger ships
+each one the first day its address appears. A run summary line says how many are
+waiting. Tax deeds can also be parcel-only (see the SiftMap parcel check below), and
+one foreclosure listed MULTIPLE PARCELS (filtered).
+
+**How the data is fetched** (no browser needed): the preview page is an empty shell;
+items come from `index.cfm?zaction=AUCTION&Zmethod=UPDATE&FNC=LOAD&AREA=W`, which is
+STATEFUL (answers for the date the session last previewed, so preview first, same
+cookies). Ten items per page, page N is `bypassPage=N`, the last page repeats when you
+run past it, and the reply is JSON holding token-compressed HTML. The calendar declares
+each day's active count, which matched the items read on all 15 in-window dates, so a
+short read fails loudly and names the date.
+
+**Tax deed rows say "Tax Deed Sale" in Notes** (`Miami-Dade County, FL Tax Deed Sale
+12-10-2026, Auction URL ...`); foreclosures keep "Foreclosure Sale". It rides on
+`Listing.sale_type`, and the file self-check in `writers.py` accepts either wording and
+rejects any other. **Every row's URL is the broader sale-date page on the realtaxdeed
+host** (`miami-dade.realtaxdeed.com/index.cfm?zaction=AUCTION&Zmethod=PREVIEW&
+AUCTIONDATE=MM/DD/YYYY`), which is the same backend as realforeclose and lists both
+sale types for the date. Item detail pages need a login, so there is no per-item URL.
+
+### The SiftMap parcel check (2026-11-28)
+
+`siftmap_resolve.py` runs before Smarty and the merge for any state whose listings carry
+a parcel number (Florida today; every other state skips it at no cost). It exists because
+of what the county's addresses turned out to look like: of the 77 addressed Miami-Dade
+rows only **12 matched SiftMap by plain address, all 77 matched by parcel number**. The
+county writes grid streets without the USPS ordinal ("NW 87 AVE" against SiftMap's
+"NW 87th Ave", 62 of 77), uses a municipality where SiftMap has the postal city (13 of
+77; ZIP agreed on all 77), and writes units its own way ("C301" against "Apt 301c").
+
+- **Land is dropped**, judged by SiftMap's `property_type` (`land_residential`,
+  `land_commercial`). Three of the 77 were land despite having house numbers, so a
+  missing street number is only a hint; SiftMap is the check. (`structure_type` is a
+  different, often empty field. The first version read it and dropped 0 of 3.)
+- **A parcel with no usable street** (parcel-only, or a street with no house number) is
+  looked up by parcel number. A real property ships with SiftMap's address; a parcel
+  SiftMap does not hold is dropped as likely land or right-of-way. The three parcel-only
+  tax deeds on 2026-11-28 were not in SiftMap (assessed at $938 and the like).
+- **The address that ships is SiftMap's own string**, unit included, applied to COPIES at
+  the last step. Measured on the shipped file: 64 of 64 match SiftMap by plain address,
+  each character for character. The ledger, merge and auction.com/Xome dedupe all key on
+  the COUNTY'S spelling, which never depends on SiftMap being reachable. (The first
+  version mutated the ledger's own objects, the ledger recorded SiftMap-spelled keys, and
+  29 of 77 properties shipped again as new on the second run. The regression is pinned.)
+- **No answer is not a "no".** A transport or auth failure raises, is never cached, leaves
+  an addressed listing as the county wrote it, and drops a street-less one with the outage
+  as its reason; the summary says SiftMap was unreachable. Results are cached in
+  `_state/siftmap_cache.json` (a hit forever, a miss for 7 days), so a daily run only
+  looks up new parcels. It uses `SIFT_API_FARDEEN` (via `sift_address_check`).
+- 236 of 310 foreclosures had neither a parcel nor an address on day one, so there is
+  nothing to look up for them; they ship when the clerk publishes. One parcel maps to a
+  different house number in SiftMap (a condo complex with two street addresses); SiftMap's
+  ships and the run summary counts it.
+
+Ordinals are added to the county's own grid streets as well (`add_grid_ordinal`), so the
+county-form key agrees with auction.com and Xome (10 duplicates caught on the replay
+against 3 before), and so a SiftMap outage still ships a USPS-shaped street.
+
+Condo units are a bare trailing number after the street suffix ("5300 NW 87 AVE 1406",
+also the hyphenated "3-14"); `split_trailing_unit` only splits behind a suffix or
+post-directional because Miami-Dade streets are themselves numbered.

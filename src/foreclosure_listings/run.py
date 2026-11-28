@@ -41,6 +41,7 @@ from foreclosure_listings import (  # noqa: E402
     ledger as ledger_mod,
     normalize,
     registry,
+    siftmap_resolve as siftmap_mod,
     smarty as smarty_mod,
     snapshots,
     transports,
@@ -111,6 +112,11 @@ def _assess(spec, outcome, history) -> tuple:
     # Zero rows from the source is a failure. Zero rows *surviving the date
     # window* is not -- that is a legitimately quiet fortnight, and the
     # filtered file proves the source was read.
+    if outcome.rows_seen == 0 and spec.may_be_empty:
+        warnings.append("no sales are scheduled in the calendar window (the calendar "
+                        "itself was read and has day cells, so this is a quiet county, "
+                        "not a broken page)")
+        return "ok", "", warnings, integrity
     if outcome.rows_seen == 0:
         return "empty", "source returned no rows at all", warnings, integrity
 
@@ -262,8 +268,12 @@ def _run_source(spec, ctx, out_dir, *, replay: str = "", dry_run: bool = False):
 
 
 def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
-                       reemit_rescheduled=True, verify_all=False):
-    """Smarty -> merge -> ledger -> the skip-trace CSV.
+                       reemit_rescheduled=True, verify_all=False, extra_filtered=None):
+    """SiftMap parcel check -> Smarty -> merge -> ledger -> the skip-trace CSV.
+
+    ``extra_filtered`` receives the listings the SiftMap parcel check drops
+    (land, or a street-less parcel it cannot resolve), so they reach
+    ``_filtered.csv`` with their reason instead of vanishing.
 
     Order matters and is deliberate. Smarty runs after the per-source date
     filter so nothing is paid for that was never going to ship, and before the
@@ -273,6 +283,21 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     """
     trust = {s.key: s.trust for s in specs}
     common = {s.key: s.common_url for s in specs}
+
+    # Parcel check first: it removes land and street-less rows, so nothing below
+    # (Smarty, the merge key, the ledger) ever sees a listing with no street. A
+    # state whose listings carry no parcel number skips it entirely.
+    sift_cache = siftmap_mod.SiftCache(siftmap_mod.default_cache_path())
+    kept, dropped, sift = siftmap_mod.resolve(kept, state=state, cache=sift_cache)
+    if extra_filtered is not None:
+        extra_filtered.extend(dropped)
+    if not sift.skipped:
+        logger.info("siftmap: %d parcels (%d live, %d cached), %d matched, %d land dropped, "
+                    "%d street-less resolved, %d street-less dropped, %d errors",
+                    sift.candidates, sift.looked_up, sift.cached, sift.matched,
+                    sift.land_dropped, sift.filled, sift.unresolved_dropped, sift.errors)
+    if sift.unavailable:
+        logger.error("siftmap: %s", sift.notes[0] if sift.notes else "SiftMap unreachable")
 
     cache = smarty_mod.SmartyCache(smarty_mod.default_cache_path())
     stats = smarty_mod.resolve(kept, cache=cache, state=state,
@@ -321,15 +346,25 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         external=external,
     )
 
-    path = writers.write_skiptrace_csv(to_ship, out_dir, state, run_date, common,
-                                       flags=unverified)
+    # The address that ships is SiftMap's, where the parcel matched. Done here,
+    # after the ledger has decided, so the keys it recorded stay the county's.
+    # Copies, not the ledger's own objects: the commit below recomputes keys from
+    # the originals, and they must stay the county's spelling.
+    shipped = siftmap_mod.canonicalize(to_ship)
+    canonical = siftmap_mod.changed(to_ship, shipped)
+    # Review flags are keyed by object id, so they follow the copies.
+    ship_flags = {id(c): unverified[id(o)] for o, c in zip(to_ship, shipped)
+                  if id(o) in unverified}
+
+    path = writers.write_skiptrace_csv(shipped, out_dir, state, run_date, common,
+                                       flags=ship_flags)
 
     # The same rows again, into the all-states folder, so the team uploads one
     # file a day instead of one per state. Before the ledger commit, like the
     # state file: if this fails nothing is recorded as shipped and the next
     # run offers these rows again.
     combined = writers.append_combined(
-        writers.skiptrace_rows(to_ship, state, common, flags=unverified), run_date)
+        writers.skiptrace_rows(shipped, state, common, flags=ship_flags), run_date)
 
     # Only now, with the file written and read back clean, is anything recorded
     # as handled.
@@ -358,6 +393,15 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         "shipped": len(to_ship),
         "ledger_entries": len(book.entries),
         "combined": combined,
+        "siftmap": {"candidates": sift.candidates, "looked_up": sift.looked_up,
+                    "cached": sift.cached, "matched": sift.matched,
+                    "land_dropped": sift.land_dropped, "filled": sift.filled,
+                    "unresolved_dropped": sift.unresolved_dropped, "held": sift.held,
+                    "unmatched_kept": sift.unmatched_kept,
+                    "house_number_differs": sift.house_number_differs,
+                    "errors": sift.errors, "skipped": sift.skipped,
+                    "unavailable": sift.unavailable, "canonical": canonical,
+                    "notes": sift.notes},
         "smarty": {"resolved": stats.resolved, "cached": stats.cached,
                    "billed": stats.attempted,
                    "already_complete": stats.already_complete,
@@ -480,7 +524,7 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         _build_deliverable(result, kept, specs, out_dir, state=state.upper(),
                            run_date=run_date, today=today,
                            reemit_rescheduled=reemit_rescheduled,
-                           verify_all=verify_all)
+                           verify_all=verify_all, extra_filtered=all_filtered)
     except writers.SkipTraceCheckFailed as exc:
         result.integrity_errors.append(str(exc))
     except Exception as exc:

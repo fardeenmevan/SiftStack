@@ -204,6 +204,11 @@ def unverified_reason(listing) -> str:
     address is not deliverable, which is worth a human look. An ABSENT verdict
     only means Smarty did not run, and is not evidence of anything.
     """
+    # An adapter can attach its own reason (a malformed address it could read but
+    # not trust). Cleared by siftmap_resolve when the parcel resolves.
+    reason = (listing.raw or {}).get("review_reason")
+    if reason:
+        return reason
     if not listing.zip:
         return "no ZIP code; the source does not publish one and Smarty did not supply it"
     if not listing.city:
