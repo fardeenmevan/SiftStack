@@ -211,4 +211,87 @@ SOURCES = [_spec(k, c) for k, c in REALAUCTION.items()] + [
               "street-only or city-only. Stayed and postponed auctions are filtered with "
               "their status as the reason.",
     ),
+    SourceSpec(
+        key="collier",
+        name="Collier County Clerk foreclosure sales (ShowCase calendar) + Property Appraiser parcels",
+        state=STATE,
+        common_url="https://cms.collierclerk.com/ShowCaseWeb/",
+        transport="http",
+        # The address is NOT published by the clerk: it is inferred by matching the
+        # defendants to the appraiser's owner roll, so this ranks below a clerk that
+        # prints the address itself (85) and above nothing it could be mistaken for.
+        trust=70,
+        expected_min_rows=0,
+        expected_max_rows=500,
+        may_be_empty=True,
+        notes="Collier runs no RealForeclose site. Verified 2026-11-29: ShowCaseWeb is an "
+              "Angular app over a JSON API that needs only an anonymous 'Public' token "
+              "(POST sci/account/authenticate, no captcha: captchaEnabled=0). Calendar: "
+              "sci/calendar/summary (event type 77 = Foreclosure Sale, location 60 = "
+              "Naples Multi-Purpose Room) gives the sale days and a per-day count; "
+              "sci/calendar/details gives the case numbers (the count equals the DISTINCT "
+              "case numbers, a case can repeat as several event rows); sci/case/{sid}/parties "
+              "gives plaintiff and defendants. NO address anywhere on the clerk side. "
+              "Address comes from the Property Appraiser's free bulk file int_parcels_csv "
+              "(owner 'LAST, FIRST' + site address + UseCode), downloaded at most ONCE per "
+              "day per the appraiser's llms.txt and cached under _state/collier. The "
+              "appraiser's Property Search is deliberately NOT scripted: its robots.txt and "
+              "llms.txt cap automated use at one parcel per 10 seconds and send automated "
+              "clients to the bulk files. A case whose defendants match no improved parcel, "
+              "or match more than one, is filtered with the reason, never guessed.",
+    ),
+    SourceSpec(
+        key="okaloosa",
+        name="Okaloosa County Clerk foreclosures (Bid4Assets)",
+        state=STATE,
+        common_url="https://www.bid4assets.com/OkaloosaFL/calendar",
+        transport="http",
+        trust=80,
+        expected_min_rows=0,
+        expected_max_rows=500,
+        may_be_empty=True,
+        notes="Same Bid4Assets platform as Citrus (POST /sheriffsales/landingpagesearch returns the "
+              "whole list as JSON with its own count). Verified 2026-11-29: 21 auctions, 17 Preview + "
+              "4 Stayed. Unlike Citrus the grid Address is unreliable (a party-name title, a street "
+              "with boilerplate glued on, or a street with no city), so every live auction's own "
+              "page is read and its Location block cleaned. No parcel number is published. Some "
+              "auctions publish NO address at all (a 'LENDER vs. BORROWER' title and a legal "
+              "description); those are filtered as 'no address published', not guessed.",
+    ),
+    SourceSpec(
+        key="sumter",
+        name="Sumter County Clerk foreclosure sales",
+        state=STATE,
+        common_url="https://www.sumterclerk.com/courts/foreclosures/foreclosure-sales/",
+        transport="http",
+        trust=85,
+        expected_min_rows=0,
+        expected_max_rows=500,
+        may_be_empty=True,
+        notes="One static page of cards (Status, Sale Date, Case Number, Judgement Amount, Parties, "
+              "Address). Verified 2026-11-29: 41 cards from 07/2026 forward, 34 scheduled and 7 "
+              "cancelled; 38 carry an address, 3 do not. Addresses are 'STREET, CITY, FL ZIP' except "
+              "two with no commas ('1258 NILES COURT THE VILLAGES FL  32162'), split on a known "
+              "Sumter city. Sales are at the courthouse, 10:00am. robots.txt allows '*' (content "
+              "signal search=yes, ai-train=no) and names specific AI crawlers, which this client is "
+              "not; it reads one public page per run.",
+    ),
+    SourceSpec(
+        key="sumter_tax_deeds",
+        name="Sumter County Clerk tax deed sales",
+        state=STATE,
+        common_url="https://www.sumterclerk.com/public-records/tax-deeds/tax-deed-sales/",
+        transport="http",
+        trust=85,
+        expected_min_rows=0,
+        expected_max_rows=500,
+        may_be_empty=True,
+        notes="A Vue shell: the sales are a JSON array in the :taxdeeds attribute of a "
+              "<tax-deed-sales> component (cert, file, parcel, owner, opening_bid, cert_holder, "
+              "status, iso_sale_date, link, notes). Verified 2026-11-29: 10 sales, all scheduled "
+              "2027-01-07. NO street address is published, only parcel + owner, so each is "
+              "emitted street-less with its parcel and resolved through SiftMap (land is dropped). "
+              "A missing component is a shape error, not an empty month (a plain read of the "
+              "cards first mistook this page for empty).",
+    ),
 ]
