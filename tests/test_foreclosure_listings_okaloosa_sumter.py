@@ -162,7 +162,7 @@ def test_tax_deeds_read_embedded_json_and_ship_streetless_with_a_parcel():
     l = out.listings[0]
     assert l.street == "" and l.raw["parcel_id"] == "J23-075" and l.raw["needs_apn_lookup"] is True
     assert l.sale_type == "Tax Deed Sale" and l.sale_time == "11:00 AM"
-    assert l.listing_url.endswith("/x-966/") and l.case_number == "File 5078 Cert 966"
+    assert l.listing_url == td.URL and "/x-966" not in l.listing_url and l.case_number == "File 5078 Cert 966"
     assert "Official Record" in l.place_of_sale
     assert out.rows_seen == len(out.listings) + len(out.filtered) + len(out.rejects)
 

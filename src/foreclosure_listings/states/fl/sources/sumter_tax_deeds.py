@@ -145,7 +145,7 @@ def parse(docs, ctx) -> ParseOutcome:
             sale_date_raw=s.get("sale_date", ""), state="FL",
             case_number=f"File {s.get('file')} Cert {s.get('cert')}".strip(),
             opening_bid=normalize.parse_money(str(s.get("opening_bid") or "")),
-            sale_time=when, place_of_sale=place, listing_url=s.get("link") or URL,
+            sale_time=when, place_of_sale=place, listing_url=URL,
             sale_type=notes.TAX_DEED_SALE_TYPE,
             raw={"parcel_id": parcel, "owner": owner, "cert_holder": s.get("cert_holder", ""),
                  "status": s.get("status", ""), "file": s.get("file", ""), "cert": s.get("cert", "")},
