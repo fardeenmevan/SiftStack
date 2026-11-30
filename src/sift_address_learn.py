@@ -33,6 +33,22 @@ def score(cases):
     print("correct %d  wrong %d  missed %d  of %d" % (ok, wrong, miss, len(cases)))
     return wrong
 
+def learn_review_corrected(path):
+    """Need_Review_Corrected.csv: the review rows with a 'Correct Address' (+ APN) column filled in by hand."""
+    have = {tuple(x[:5]) for x in load()}
+    new = []
+    for r in csv.DictReader(open(path, encoding="utf-8-sig")):
+        want = (r.get("Correct Address") or "").split(",")[0].strip()
+        if not want or not re.match(r"^\d", want): continue          # no street to learn from
+        county, _ = C.notes_county(r["Notes"])
+        row = [r["Property Street"], r["Property City"], r["Property State"], r["Property Zip Code"],
+               r.get("Original APN") or "", county, want, (r.get("APN") or "").strip()]
+        if tuple(row[:5]) not in have: new.append(row)
+    with open(FIX, "a", encoding="utf-8") as fh:
+        for row in new: fh.write(chr(9).join(row) + chr(10))
+    print("%d new cases added to %s" % (len(new), FIX))
+    return new
+
 def learn(corrected, review):
     rev = list(csv.DictReader(open(review, encoding="utf-8-sig")))
     by_url = {r["Notes"].split("Auction URL")[-1].strip(): r for r in rev}
@@ -56,6 +72,9 @@ if __name__ == "__main__":
     ap.add_argument("--check", action="store_true"); ap.add_argument("--learn"); ap.add_argument("--review")
     a = ap.parse_args()
     if a.learn:
+        if "Correct Address" in open(a.learn, encoding="utf-8-sig").readline():
+            new = learn_review_corrected(a.learn)
+            sys.exit(1 if new and score(new) else 0)
         review = a.review
         if not review:
             d = re.search(r"(\d{2}-\d{2}-\d{4})", os.path.basename(a.learn)).group(1)

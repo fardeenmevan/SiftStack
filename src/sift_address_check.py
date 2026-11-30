@@ -138,7 +138,7 @@ def clean_src(street, z):
         if len(t) >= 3 and t[-2].upper().strip(".") in ROUTEISH:
             pass                                                                     # 'Highway 6': the number is the road
         elif len(t) >= 4 and t[-2].upper().strip(".") in SUFFIXES and (
-                (re.fullmatch(r"[A-Z]?\d+[A-Z0-9]*", t[-1], re.I)) or (len(t[-1]) == 1 and t[-1].isalpha())):
+                (re.fullmatch(r"[A-Z]?\d+[A-Z0-9]*", t[-1], re.I)) or (len(t[-1]) == 1 and t[-1].isalpha() and t[-1].upper() not in DIR)):
             unit = t[-1].upper(); s = " ".join(t[:-1])                               # 'Aster Ct 9'
     hns = []
     m = re.match(r"^(\d+)-(\d+)\s+(.*)$", s) or re.match(r"^(\d+)\s+(\d{3,})\s+(.*)$", s)
@@ -156,6 +156,8 @@ def street_aliases(rest, county):
         init = "".join(x[0] for x in county.upper().split())
         if w[0].upper() in (init, init + "O") and len(w[0]) <= 3:
             out.append(" ".join([county + " County"] + w[1:]))
+    ab = " ".join(SUF.get(x.upper(), x) if x.upper() in SUF else x for x in w)   # 'Lake Shore Drive' -> 'Lake Shore Dr'
+    out.append(ab)
     out += [re.sub(r"(?i)\b(Rt|Rte)\b", "Route", rest), re.sub(r"(?i)^State (Hwy|Highway)\b", "Highway", rest),
             re.sub(r"(?i)\bHwy\b", "Highway", rest)]
     return [x for i, x in enumerate(out) if x and x != rest and x not in out[:i]]
@@ -226,6 +228,7 @@ def by_house(street, city, state, z, county):
                "%s, %s %s" % (hn, state, zz), "%s %s, %s" % (hn, city, state), "%s, %s" % (b, state)]
         if county: qs.append("%s, %s County, %s" % (b, county, state))
         for al in street_aliases(rest, county):
+            if unit: qs.append("%s %s # %s, %s %s" % (hn, al, unit, state, zz))
             qs += ["%s %s, %s %s" % (hn, al, state, zz), "%s %s, %s" % (hn, al, state)]
         for q in qs:
             for c in ac(q):
@@ -245,7 +248,8 @@ def by_house(street, city, state, z, county):
         loc = (zz and ca["postal_code"] == zz) or toks(ca["city"]) == toks(city)
         d = detail(c["id"])
         ok_county = bool(county and d and cty(d.get("county")) == cty(county))
-        if d and county and d.get("county") and not ok_county: continue              # wrong county: reject even if ZIP/city agree
+        zip_exact = bool(zz and ca["postal_code"] == zz)   # street + ZIP identical: the city is SiftMap's to name
+        if d and county and d.get("county") and not ok_county and not zip_exact: continue              # wrong county: reject even if ZIP/city agree
         if loc or ok_county:
             out.append((r, c, ca, d, "house+fuzzy %.2f %s" % (r, "loc" if loc else "county")))
     if not out: return None
