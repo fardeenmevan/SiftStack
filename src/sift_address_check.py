@@ -253,8 +253,14 @@ def by_house(street, city, state, z, county):
         if loc or ok_county:
             out.append((r, c, ca, d, "house+fuzzy %.2f %s" % (r, "loc" if loc else "county")))
     if not out: return None
-    if len({canon(o[2]["street"]) + str(cand_unit(o[2]["street"])) for o in out if o[0] == out[0][0]}) > 1:
-        return None                                                                  # two different properties tie: do not guess
+    tied = [o for o in out if o[0] == out[0][0]]
+    if len({canon(o[2]["street"]) + str(cand_unit(o[2]["street"])) for o in tied}) > 1:
+        # Two different properties tie on the street NAME (core() drops the suffix, so "65th Ter" and "65th St" both
+        # score 1.0). Break the tie only when exactly one of them has the source's own suffix; otherwise do not guess.
+        same = [o for o in tied if canon(o[2]["street"]) == canon(base)]
+        if len({canon(o[2]["street"]) + str(cand_unit(o[2]["street"])) for o in same}) != 1:
+            return None
+        out = same + [o for o in out if o not in same]
     r, c, ca, d, how = out[0]
     return c, ca, d, how
 

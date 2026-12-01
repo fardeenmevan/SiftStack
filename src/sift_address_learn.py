@@ -67,12 +67,38 @@ def learn(corrected, review):
     print("%d corrected rows found, %d new cases added to %s" % (sum(1 for u in user if u["Notes"].split("Auction URL")[-1].strip() in by_url), len(new), FIX))
     return new
 
+def learn_corrected_columns(path, review):
+    """Need_Review_Corrected.csv with 'Corrected Address/City/State/Zip Code' + APN columns beside the ORIGINAL
+    'Property Street/City/State/Zip Code' (the 12-01-2026 shape). Only rows that still carry an original street are
+    corrections of review rows; rows added by hand (original blank) have no source address to learn from."""
+    rev = {r["Notes"].split("Auction URL")[-1].strip(): r for r in csv.DictReader(open(review, encoding="utf-8-sig"))}
+    have = {tuple(x[:5]) for x in load()}
+    new = []
+    for u in csv.DictReader(open(path, encoding="utf-8-sig")):
+        want = (u.get("Corrected Address") or "").strip()
+        if not (u.get("Property Street") or "").strip() or not re.match(r"^\d", want): continue
+        r = rev.get(u["Notes"].split("Auction URL")[-1].strip(), {})
+        county, _ = C.notes_county(u["Notes"])
+        row = [u["Property Street"], u["Property City"], u["Property State"], u["Property Zip Code"],
+               r.get("APN", ""), county, want, (u.get("APN") or "").strip()]
+        if tuple(row[:5]) not in have: new.append(row)
+    with open(FIX, "a", encoding="utf-8") as fh:
+        for row in new: fh.write(chr(9).join(row) + chr(10))
+    print("%d new cases added to %s" % (len(new), FIX))
+    return new
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true"); ap.add_argument("--learn"); ap.add_argument("--review")
     a = ap.parse_args()
     if a.learn:
-        if "Correct Address" in open(a.learn, encoding="utf-8-sig").readline():
+        head = open(a.learn, encoding="utf-8-sig").readline()
+        if "Corrected Address" in head:
+            d = re.search(r"(\d{2}-\d{2}-\d{4})", os.path.basename(a.learn)).group(1)
+            rv = a.review or os.path.join(C.ROOT, "output", "Sift_Imports", "PF Xome Auction-com List %s_Need_Review.csv" % d)
+            new = learn_corrected_columns(a.learn, rv)
+            sys.exit(1 if new and score(new) else 0)
+        if "Correct Address" in head:
             new = learn_review_corrected(a.learn)
             sys.exit(1 if new and score(new) else 0)
         review = a.review
