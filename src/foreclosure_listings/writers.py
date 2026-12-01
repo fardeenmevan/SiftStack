@@ -394,9 +394,11 @@ def read_run_log(state: str, source_key: str, limit: int = 5) -> list:
 
 # ── the deliverable ────────────────────────────────────────────────────
 
-# Exactly these six columns, in exactly this order. Not derived from anything,
+# Exactly these columns, in exactly this order. Not derived from anything,
 # so no refactor elsewhere can quietly change the shape of the file the team
-# uploads.
+# uploads. APN (the county parcel number, when the source publishes one) was
+# added as the last column at Fardeen's request, 2026-12-01; it is blank for
+# sources that carry no parcel.
 SKIPTRACE_COLUMNS = [
     "Notes",
     "Property Street",
@@ -404,6 +406,7 @@ SKIPTRACE_COLUMNS = [
     "Property State",
     "Property Zip Code",
     "Foreclosure Case Number",
+    "APN",
 ]
 
 SUPPRESSED_COLUMNS = [
@@ -441,6 +444,18 @@ class SkipTraceCheckFailed(Exception):
     """The written file is not fit to upload. Different from a source failing."""
 
 
+def _apn(l) -> str:
+    """The county's parcel number for a listing, or "".
+
+    The source's own parcel is preferred (it is what the clerk or appraiser
+    publishes); SiftMap's stored APN fills in when a street-less row was
+    resolved through the parcel. A "multiple parcels" label is not an APN.
+    """
+    from foreclosure_listings import siftmap_resolve
+
+    return siftmap_resolve.parcel_of(l) or (l.siftmap or {}).get("apn", "") or ""
+
+
 def skiptrace_rows(listings: list, state: str, common_urls: dict,
                    flags: dict = None) -> list:
     """The six-column rows for a set of listings, flagged rows first.
@@ -472,6 +487,7 @@ def skiptrace_rows(listings: list, state: str, common_urls: dict,
         "Property State": (l.state or state).upper(),
         "Property Zip Code": l.zip,
         "Foreclosure Case Number": l.case_number,
+        "APN": _apn(l),
     } for l in listings]
 
 
@@ -517,7 +533,10 @@ def _read_skiptrace(path: Path, columns=None) -> list:
         return []
     with open(path, newline="", encoding="utf-8-sig") as fh:
         reader = _csv.DictReader(fh)
-        if reader.fieldnames != columns:
+        # A file written earlier the same day, before APN was a column, has the
+        # same header minus APN. Its rows are valid; APN reads back as blank.
+        legacy = [c for c in columns if c != "APN"]
+        if reader.fieldnames not in (columns, legacy):
             raise SkipTraceCheckFailed(
                 f"{path.name} already exists with header {reader.fieldnames}; "
                 f"refusing to merge into a file in a different format")
@@ -624,7 +643,8 @@ def check_skiptrace_csv(path: Path, state, *, expected_rows: int,
         where = f"line {i}"
         is_flagged = note.startswith(REVIEW_PREFIX)
         if flagged is True:
-            if not (row[6] if len(row) > 6 else "").strip():
+            reason_at = len(SKIPTRACE_COLUMNS)
+            if not (row[reason_at] if len(row) > reason_at else "").strip():
                 problems.append(f"{where}: a review file row with no Review Reason")
             if is_flagged:
                 problems.append(f"{where}: the reason belongs in Review Reason, not Notes")

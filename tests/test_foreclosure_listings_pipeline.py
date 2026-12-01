@@ -500,7 +500,7 @@ def test_skiptrace_csv_has_exactly_the_agreed_columns():
     header = path.read_text(encoding="utf-8-sig").splitlines()[0]
     assert header.lstrip("﻿").split(",") == [
         "Notes", "Property Street", "Property City", "Property State",
-        "Property Zip Code", "Foreclosure Case Number"]
+        "Property Zip Code", "Foreclosure Case Number", "APN"]
 
 
 def test_the_self_check_catches_a_blank_zip():
@@ -733,7 +733,7 @@ def test_combined_splits_review_rows_out_and_accumulates_states():
         assert len(review) == 1 and review[0]["Review Reason"] == "no ZIP"
         assert not review[0]["Notes"].startswith(writers.REVIEW_PREFIX)
         assert list(review[0].keys()) == writers.REVIEW_COLUMNS
-        assert writers.REVIEW_COLUMNS[-2:] == ["Foreclosure Case Number", "Review Reason"]
+        assert writers.REVIEW_COLUMNS[-2:] == ["APN", "Review Reason"]
         assert list(skip[0].keys()) == writers.SKIPTRACE_COLUMNS
         assert info["skiptrace_added"] == 1 and info["review_added"] == 0
     finally:
@@ -788,6 +788,35 @@ def test_the_combined_self_check_refuses_a_review_row_in_the_skiptrace_file():
             assert "REVIEW ADDRESS" in str(exc)
             return
         raise AssertionError("a review row passed the skip-trace file check")
+    finally:
+        restore()
+
+
+def test_apn_column_carries_the_parcel_where_a_source_has_one():
+    """APN is the last skip-trace column: the source's parcel, else SiftMap's,
+    else blank. A "multiple parcels" label is not an APN."""
+    def row(raw=None, siftmap=None):
+        l = Listing(source="x", street="1 Elm St", city="Town", state="FL", zip="32301",
+                    county="Leon", sale_date=date(2026, 11, 3), case_number="C-1",
+                    raw=raw or {}, siftmap=siftmap or {})
+        return writers.skiptrace_rows([l], "FL", {})[0]
+    assert writers.SKIPTRACE_COLUMNS[-1] == "APN"
+    assert row({"parcel_id": "41-01-50-00N-001.0"})["APN"] == "41-01-50-00N-001.0"
+    assert row({}, {"apn": "095M B 08011"})["APN"] == "095M B 08011"
+    assert row({"parcel_id": "MULTIPLE PARCELS"})["APN"] == ""
+    assert row()["APN"] == ""
+
+
+def test_a_same_day_file_written_before_the_apn_column_still_merges():
+    restore = _combined_sandbox()
+    try:
+        skip, _ = writers.combined_paths("2026-10-13")
+        legacy = [c for c in writers.SKIPTRACE_COLUMNS if c != "APN"]
+        writers._write_rows(skip, legacy, [_row("1 Elm St", "37919", "TN")])
+        info = writers.append_combined([_row("3 Pine St", "01040", "MA", "Hampden")],
+                                       "2026-10-13")
+        assert info["skiptrace_rows"] == 2
+        assert list(_read(info["skiptrace_csv"])[0].keys()) == writers.SKIPTRACE_COLUMNS
     finally:
         restore()
 

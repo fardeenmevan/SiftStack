@@ -1548,7 +1548,11 @@ because a blocked source is visibly absent while a corrupted CSV gets skip trace
 ### The deliverable, the ledger and the merge
 
 Six columns exactly: `Notes, Property Street, Property City, Property State,
-Property Zip Code, Foreclosure Case Number`. The file is **re-read after writing
+Property Zip Code, Foreclosure Case Number`.
+**APN is a 7th column since 2026-12-01 (Fardeen).** It carries the county parcel number
+(`listing.raw["parcel_id"]`, else SiftMap's stored APN) and is blank for sources that publish none
+(today: the Florida RealAuction counties, Citrus, Collier, Okaloosa and Sumter; AL, TN and MA sources carry no parcel).
+The reader accepts a same-day file written before the column existed. The file is **re-read after writing
 and checked** (column order, non-empty street/city, state == AL, 5-digit ZIP, Notes
 matching the agreed form); a failure is exit 4 rather than a warning, because "the
 file is wrong" is a different operator action from "a source is down".
