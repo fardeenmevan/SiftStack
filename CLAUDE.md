@@ -1915,6 +1915,60 @@ shipped 0. `run.py --state FL`, runbook section "Florida, county by county".
 - **Collier (48th FL source, 2026-11-29) is NOT RealAuction.** `sources/collier.py`: the clerk's ShowCaseWeb JSON API (anonymous `Public` token, no captcha) gives sale days, case numbers (the calendar's declared count equals DISTINCT case numbers, not rows) and plaintiff/defendants, but NO address. Addresses come from joining defendants to the appraiser's free bulk `int_parcels_csv` (owner `LAST, FIRST`, site address, UseCode); the appraiser's `llms.txt`/`robots.txt` forbid scripting the Property Search beyond 1 parcel per 10 s and allow each bulk file ONCE per day per IP, so it is cached in `output/foreclosure_listings/_state/collier` and never re-downloaded the same day. Land-only parcels are dropped; ties are `ambiguous` and filtered with candidates in `raw`. First live run: 60 cases (7 sale days + later ones), 40 addressed. `python -m foreclosure_listings.states.fl.sources.collier --cases` writes the case list CSV on its own. Tests: `tests/test_foreclosure_listings_collier.py` (15). **Daily behavior (Fardeen, 2026-11-29): only NEW cases are resolved.** Every resolved case is remembered in `_state/collier/case_cache.json` (unmatched ones retried after 14 days); a normal day fetches parties for new cases only and downloads nothing, reusing any owner roll up to 7 days old (measured: second run 0 new, 38 s). Operator-confirmed addresses go in `_state/collier/manual_matches.csv` (`case_number` base, parcel, street, unit, city, zip, owner) and always win. Notes use the standard form with `cms.collierclerk.com`. Matching happens in `fetch` and the result is the `resolved` snapshot, so `--replay` re-renders results but does not re-match.
 **Okaloosa + Sumter (sources 49-51, 2026-11-29).** `okaloosa` is Bid4Assets (`/OkaloosaFL/calendar`, helpers reused from `citrus_bid4assets`): the grid Address is unreliable, so each live auction's page is read; some auctions publish NO address (case caption + legal description only) and are filtered, and a caption that merely starts with digits ("21st MORTGAGE CORPORATION vs. ...") is rejected by `_is_street`. No parcel is published, so SiftMap is address-only. `sumter` is one static card page (Status/Sale Date/Case Number/Parties/Address); addresses come as two commas, none, or one comma after the city ("... THE VILLAGES, FL"), split on a known Sumter city list. `sumter_tax_deeds` is a Vue shell: the sales are JSON in the `:taxdeeds` attribute of a `<tax-deed-sales>` component (cert, file, parcel, owner, opening_bid, status, iso_sale_date, link, notes). A first plain read of the cards wrongly saw "no sales" (a missing component is now a shape error, not an empty month). No street is published, only parcel + owner, so rows go street-less through the SiftMap parcel step: 3 of 10 resolved on 2026-11-29; SiftMap holds no record for the other 7 (alphanumeric Sumter parcels like G29A334 and one dashed one, F01-115), which are filtered unless an operator supplies the address in `_state/sumter/manual_parcels.csv` (`parcel, street, city, zip`; carried into the run as a snapshot). 2026-11-29: 6 of the 7 were supplied by hand (F01-115 left out) and ship with the sale's own page as the Notes URL. Sumter robots.txt allows `*` but names AI crawlers; this client is neither. First run at `--lead-days 6`: Okaloosa 9 + Sumter 4 shipped into the same day's Florida file as Collier (48 rows). Tests: `tests/test_foreclosure_listings_okaloosa_sumter.py` (16).
 
+## Foreclosure Listings: Ohio, 88 counties (2026-12-02)
+
+Fifth state pack, `states/oh/`: **87 counties on `<county>.sheriffsaleauction.ohio.gov` plus Stark
+on its own site.** Hosts come from `OH_SheriffSaleAuction_Counties_2026-12-02.csv` (Fardeen).
+`run.py --state OH` (default 1 worker; `--workers 4` ran all 88 in one dry run, no 403/429).
+Dry run 2026-12-02: 87 of 88 sources ok on the first pass (the one failure was a bad "always busy"
+flag, below), no rejects; 586 live listings across the RealAuction counties at window = today.
+
+- **Same engine as Florida, different skin.** The Ohio sites are RealAuction's "Realauction-ohio", so
+  `firms/realauction.py` serves them with `default_type="FORECLOSURE"` (Ohio has no "Auction Type" row
+  and sells foreclosures only). Differences handled in the shared firm, Florida byte-identical (36 FL
+  tests unchanged): the calendar label is wrapped in `<b>`; item rows are `<th>`+`<td>`; the item div has
+  attributes before its id (`<div tabindex="0"id="AITEM_...`); the city line has no state; **Cuyahoga
+  writes ZIP+4 with no dash** (`441030000`); **Logan writes `Quincy , NO ZIP`** (a city with no ZIP, SiftMap
+  fills it); case numbers carry the sheriff's sale id (`CV2025062593 (11313)`; the court's number is kept,
+  the id goes to `raw["sale_id"]`); parcels sold together read `43-005-14-16-011-000 & 012-000` (the first
+  is the lookup key, the whole text is `raw["parcels_all"]`); the opening bid is the figure the site leads
+  with. Closed sales are `AREA=C` on the same LOAD call (used to learn parcel formats for quiet counties).
+- **The load balancer 403s a short User-Agent.** `Mozilla/5.0` alone is refused; the transport's full
+  browser UA is fine. Not an IP block.
+- **Logan is on RealAuction.** The CSV lists Logan's county page (`logancountyohio.gov/sheriff-sales.html`),
+  but that is a landing page. Its "Current Sheriff Sales" PDF lists every sale as "online -
+  logan.sheriffsaleauction.ohio.gov" (the 5 sales for 12/16/2026 are the 5 on the auction site).
+- **Stark (`sources/stark.py`).** ASP.NET WebForms. `Foreclosures.aspx` lists PENDING dates (a "No Sale"
+  label under a date with none); `ForeclosureSaleDetails.aspx?SALE_DATE=` answers "Session Expired"
+  without the list page's cookie and truncates the address at 21 characters. Each case's **Details**
+  button is a form postback: posting the date page's own form state with that button's name returns the
+  list with that case expanded (full address with state and ZIP, plaintiff, defendant, attorney). The
+  expanded cell has class `seletedDataStyle` (the site's spelling). The date page's own "N Records" count is
+  asserted. 25 listings on 2026-12-02 = 1+4+4+4+8+4 across the six pending dates.
+- **Parcel formats (`states/oh/apn_formats.py`, evidence in `apn_pairs.json`, readable table
+  `output/foreclosure_listings/Ohio_APN_Formats.csv`).** SiftMap's APN search only finds a parcel in the shape
+  it STORES, per county: Summit prints `6823603`, SiftMap stores `68-23603`. For **83 counties SiftMap holds the
+  same characters with different separators**, so a template per alphanumeric length is enough (`#` per
+  character, separators literal). Four counties need a rule: **Hamilton** zero-pads the three parts to 3/4/4
+  and adds `-00` (`51-5-42` -> `051-0005-0042-00`); **Ross** is the first nine digits as `##-##-##-###.000`
+  (its closed-sale pages glue the street onto the parcel); **Stark** is the digits zero-padded to 8 and grouped
+  2-6 (`02-15688` -> `00-215688`); **Clermont** stores letters lowercase. **Warren and Mercer have NO rule**:
+  SiftMap stores a different parcel id for the same house (Warren `0130451007` -> `1606719`, Mercer
+  `41-010700.0000` -> `03-21-404-009`), so those two match by address only. Verified on 631 (auction, SiftMap)
+  pairs from live and closed sales, 629 reproduce; the two misses are Clermont parcels with a literal dot
+  (`050117.608`). A pair is accepted only when the address match, the county and the characters all agree.
+- **Where the formats are used.** `siftmap_resolve.lookup_live` searches the verified SiftMap shape first and
+  counts its characters as the same parcel (before this, Hamilton/Ross/Stark were rejected by the strict
+  APN-equality check); `writers._apn` writes SiftMap's own stored APN for Ohio, else the county's number
+  rewritten into SiftMap's shape, so the APN column imports by APN.
+- **SiftMap needs USPS-style streets.** "905 6TH AVENUE" finds nothing; "905 6th Ave" matches. The pipeline
+  standardizes before the SiftMap stage; a probe script must do the same.
+- **Mahoning is not "always busy"**: it holds a sale or two a month, and a run whose lead window skips them
+  is quiet, not broken. Always-busy (an empty calendar fails): Cuyahoga, Franklin, Hamilton, Summit,
+  Montgomery, Lucas, Butler, Lorain, Lake. Every other county may be empty; the adapter still proves the page
+  was read by counting calendar day cells.
+- Tests: `tests/test_foreclosure_listings_oh.py` (11, offline). `normalize` and `writers` know "Ohio".
+
 ## Auction List -> SiftMap Import (daily, manual upload)
 
 `src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.

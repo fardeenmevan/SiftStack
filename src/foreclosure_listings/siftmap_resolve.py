@@ -145,6 +145,14 @@ def parcel_of(listing) -> str:
     return apn
 
 
+def state_variants(state: str, county: str, apn: str) -> list:
+    """The parcel in the shape SiftMap stores for this county, when the state pack knows it."""
+    if (state or "").upper() == "OH":
+        from foreclosure_listings.states.oh import apn_formats
+        return apn_formats.variants(county, apn)
+    return []
+
+
 def is_land(structure: str) -> bool:
     return (structure or "").strip().lower().startswith("land")
 
@@ -224,6 +232,11 @@ def lookup_live(apn: str, state: str, county: str, address: dict = None):
     #    key (1-2 searches, usually one candidate to open), and it works in every county
     #    regardless of how SiftMap dashes its APNs. Bounded so a parcel SiftMap simply does
     #    not hold (most land) costs a handful of calls, never dozens.
+    # A state pack can know the shape SiftMap stores for a county (Ohio: Summit 6823603 is
+    # 68-23603, Hamilton 51-5-42 is 051-0005-0042-00). That form is searched first, and its
+    # characters count as the same parcel when the address route accepts a candidate.
+    known = state_variants(state, county, apn)
+    accept_apns = {norm_apn(apn)} | {norm_apn(v) for v in known}
     opened = 0
     street = ((address or {}).get("street") or "").strip()
     if street:
@@ -236,15 +249,16 @@ def lookup_live(apn: str, state: str, county: str, address: dict = None):
                 if opened >= MAX_CANDIDATES_OPENED:
                     break
                 opened += 1
-                got = _accept(cand, {norm_apn(apn)})
+                got = _accept(cand, accept_apns)
                 if got:
                     return got
 
     # 2. The parcel as written, in at most a few shapes. The only route for a listing
     #    with no street, and the fallback when the address did not settle it.
-    for variant in sa.apn_variants(apn)[:MAX_APN_VARIANTS]:
+    tries = list(dict.fromkeys(known + sa.apn_variants(apn)))[:MAX_APN_VARIANTS + len(known)]
+    for variant in tries:
         for cand in _search(variant, 6):
-            got = _accept(cand, {norm_apn(apn), norm_apn(variant)})
+            got = _accept(cand, accept_apns | {norm_apn(variant)})
             if got:
                 return got
     return None

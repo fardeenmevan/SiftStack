@@ -39,7 +39,7 @@ RUN_LOG = STATE_ROOT / "runs.jsonl"
 SKIPTRACE_ROOT = ROOT / "SkipTrace"
 
 STATE_NAMES = {
-    "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "MS": "Mississippi", "TN": "Tennessee",
+    "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "OH": "Ohio", "MS": "Mississippi", "TN": "Tennessee",
     "TX": "Texas", "IL": "Illinois", "FL": "Florida", "LA": "Louisiana",
     "SC": "South Carolina", "NC": "North Carolina", "AR": "Arkansas",
 }
@@ -453,6 +453,14 @@ def _apn(l) -> str:
     """
     from foreclosure_listings import siftmap_resolve
 
+    if (l.state or "").upper() == "OH":
+        # Ohio: SiftMap's own stored APN when the parcel matched, else the county's number
+        # rewritten into SiftMap's shape (states/oh/apn_formats.py), so the file imports by APN.
+        from foreclosure_listings.states.oh import apn_formats
+
+        own = siftmap_resolve.parcel_of(l)
+        return ((l.siftmap or {}).get("apn", "")
+                or apn_formats.to_siftmap(l.county, own) or own or "")
     return siftmap_resolve.parcel_of(l) or (l.siftmap or {}).get("apn", "") or ""
 
 

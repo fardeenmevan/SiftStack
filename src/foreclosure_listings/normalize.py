@@ -209,6 +209,7 @@ _STATE_NAMES = {
     "south carolina": "SC", "north carolina": "NC", "virginia": "VA",
     "arkansas": "AR", "kentucky": "KY", "missouri": "MO",
     "massachusetts": "MA",
+    "ohio": "OH",
 }
 
 # The comma is optional because RAS Crane writes "MEMPHIS, TN, 38125"; without

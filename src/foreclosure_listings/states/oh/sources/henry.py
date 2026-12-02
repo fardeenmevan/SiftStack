@@ -1,0 +1,12 @@
+"""Henry County Sheriff -- RealAuction sale. Logic lives in
+``firms.realauction``; this binds it to the county (host: ``states.oh.REALAUCTION``)."""
+
+from foreclosure_listings.firms import realauction as _firm
+from foreclosure_listings.states.oh import REALAUCTION, SOURCES
+from foreclosure_listings.states.oh.counties import INDEX
+
+SPEC = next(s for s in SOURCES if s.key == "henry")
+
+_IMPL = _firm.RealAuction.for_county(SPEC, INDEX, {**REALAUCTION["henry"], "default_type": "FORECLOSURE"})
+fetch = _IMPL.fetch
+parse = _IMPL.parse

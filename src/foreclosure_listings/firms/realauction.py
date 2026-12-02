@@ -111,7 +111,10 @@ REQUIRED_LABELS = ("auction type:", "case #:")
 # "CITY, FL- 33194", "CITY, 33305" (Broward and Citrus omit the state), or
 # "CITY, FL- 33142-0000". The state is optional.
 _CITY_LINE_RE = re.compile(
-    r"^(?P<city>.*?)\s*(?:,\s*(?P<state>[A-Za-z]{2})\s*-?\s*|,?\s+)(?P<zip>\d{5})(?:-\d{4})?\s*$")
+    # Logan County writes "Quincy , NO ZIP" when the sheriff has no ZIP for the parcel; that is
+    # a city with no ZIP (SiftMap supplies it later), not a malformed line.
+    r"^(?P<city>.*?)\s*(?:,\s*(?P<state>[A-Za-z]{2})\s*-?\s*|,?\s+)"
+    r"(?:(?P<zip>\d{5})(?:-?\d{4})?|NO\s+ZIP)\s*$")
 # The state counts only after a comma. Without that, the last two letters of a road
 # name ("BEULAH RD 32514") read as a state "RD" and the row was rejected as WRONG_STATE.
 
@@ -153,7 +156,8 @@ def item_ids(decoded_html: str) -> list:
 _DAY_SPLIT_RE = re.compile(r"(?=<div[^>]*class=['\"]CALBOX)")
 _DAYID_RE = re.compile(r"dayid=['\"](\d{2}/\d{2}/\d{4})['\"]")
 _ENTRY_RE = re.compile(
-    r"CALTEXT['\"]>\s*([^<]*?)\s*<br>\s*<span\s+class=['\"]CALMSG['\"]>\s*"
+    # Ohio's label is wrapped in <b> ("<b>Foreclosure</b>"); Florida's is bare text.
+    r"CALTEXT['\"]>\s*(?:<b>)?\s*([^<]*?)\s*(?:</b>)?\s*<br>\s*<span\s+class=['\"]CALMSG['\"]>\s*"
     r"<span\s+class=['\"]CALACT['\"]>(\d+)</span>\s*/\s*"
     r"<span\s+class=['\"]CALSCH['\"]>(\d+)</span>\s*(\w+)")
 _TIME_RE = re.compile(r"CALTIME['\"]>\s*([^<]+?)\s*<")
@@ -282,7 +286,7 @@ class RealAuction:
     """
 
     def __init__(self, spec, counties, *, county: str, hosts, cross_check_host: str = "",
-                 url_host: str = ""):
+                 url_host: str = "", default_type: str = ""):
         self.spec = spec
         self.state = spec.state.upper()
         self.counties = counties
@@ -292,11 +296,17 @@ class RealAuction:
             raise ValueError(f"{spec.key}: a RealAuction county needs at least one host")
         self.cross_host = cross_check_host
         self.url_host = url_host
+        # Ohio's sheriff-sale sites sell foreclosures only and carry no "Auction Type" row,
+        # so the county says what it sells. Empty (Florida) keeps the row required.
+        self.default_type = default_type.upper().replace(" ", "")
 
     @classmethod
     def for_county(cls, spec, counties, cfg: dict):
         """Bind from a row of ``states.fl.REALAUCTION``."""
         fc, td = cfg.get("fc_host", ""), cfg.get("td_host", "")
+        if cfg.get("default_type"):
+            return cls(spec, counties, county=cfg["county"], hosts=(cfg["host"],),
+                       default_type=cfg["default_type"])
         if cfg.get("mirror"):
             return cls(spec, counties, county=cfg["county"], hosts=(fc,),
                        cross_check_host=td, url_host=td)
@@ -480,7 +490,9 @@ class RealAuction:
         parsed, labels = [], set()
         for (host, item_id), (sale, doc, frag) in items.items():
             fields, rows = self._fields(frag)
-            if "auction type:" not in fields and fields.get("_layout") == "div":
+            if "auction type:" not in fields and self.default_type:
+                fields["auction type:"] = self.default_type
+            elif "auction type:" not in fields and fields.get("_layout") == "div":
                 # That layout carries no type row; the host says what it sells.
                 fields["auction type:"] = ("FORECLOSURE" if host.endswith("realforeclose.com")
                                            else "TAXDEED")
@@ -534,9 +546,10 @@ class RealAuction:
 
     @staticmethod
     def _split_items(html: str):
-        parts = re.split(r'(?=<div id="AITEM_\d+")', html)
+        # Ohio puts attributes before the id (<div tabindex="0"id="AITEM_57449" ...).
+        parts = re.split(r'(?=<div[^>]*?id="AITEM_\d+")', html)
         for part in parts:
-            m = re.match(r'<div id="AITEM_(\d+)"', part)
+            m = re.match(r'<div[^>]*?id="AITEM_(\d+)"', part)
             if m:
                 yield m.group(1), part
 
@@ -552,7 +565,8 @@ class RealAuction:
         soup = BeautifulSoup(frag, "html.parser")
         rows = []
         for tr in soup.select("table.ad_tab tr"):
-            tds = tr.find_all("td", recursive=False)
+            # Florida's label cell is a <td>; Ohio's is a <th scope="row">.
+            tds = tr.find_all(["td", "th"], recursive=False)
             if len(tds) != 2:
                 continue
             rows.append((normalize.clean_text(tds[0].get_text(" ", strip=True)).lower(),
@@ -613,8 +627,8 @@ class RealAuction:
             return vals[0], vals[-1]
         if len(vals) == 1:
             v = vals[0]
-            if re.search(r",\s*(?:[A-Za-z]{2}\s*-?\s*)?\d{5}(?:-\d{4})?\s*$", v) \
-                    or re.fullmatch(r"[A-Za-z .'-]+,?\s*(?:[A-Za-z]{2}\s*-?\s*)?\d{5}(?:-\d{4})?", v):
+            if re.search(r",\s*(?:[A-Za-z]{2}\s*-?\s*)?\d{5}(?:-?\d{4})?\s*$", v) \
+                    or re.fullmatch(r"[A-Za-z .'-]+,?\s*(?:[A-Za-z]{2}\s*-?\s*)?\d{5}(?:-?\d{4})?", v):
                 return "", v
             return v, ""
         return "", ""
@@ -682,14 +696,32 @@ class RealAuction:
         state = ((m.group("state") or "").upper()) if m else ""
         if state and state != self.state:
             return None, "WRONG_STATE", f"item {item_id}: address says {state!r}", ""
-        zip5 = normalize.zip5(m.group("zip")) if m else ""
+        zip5 = normalize.zip5(m.group("zip") or "") if m else ""
 
         folio = fields.get("_folio", "")
         parcel = self._parcel(fields)
-        money = (fields.get("final judgment amount:") if atype == "FORECLOSURE"
-                 else fields.get("opening bid:")) or ""
+        parcels_all = parcel
+        if self.default_type:
+            # Ohio lists parcels sold together as "43-005-14-16-011-000 & 012-000". The first is
+            # the one SiftMap can be asked about; the full text stays in raw.
+            parcel = re.split(r"\s*(?:&|;|,)\s*", parcel.strip(), maxsplit=1)[0].strip()
+        if self.default_type:
+            # Ohio: the minimum opening bid is the figure the site leads with.
+            money = fields.get("opening bid:") or fields.get("final judgment amount:") or ""
+        else:
+            money = (fields.get("final judgment amount:") if atype == "FORECLOSURE"
+                     else fields.get("opening bid:")) or ""
 
         street_raw, zip5 = peel_trailing_zip(street_raw, zip5)
+
+        # Ohio appends the sheriff's sale id to the case number: "CV2025062593 (11313)".
+        # The court's number is the part before it, and that is what a docket search takes.
+        case_number = fields.get("case #:", "").strip()
+        sale_id = ""
+        if self.default_type:
+            m_case = re.match(r"^(.*?)\s*\((\w+)\)\s*$", case_number)
+            if m_case:
+                case_number, sale_id = m_case.group(1).strip(), m_case.group(2)
 
         # No house number usually means land: a bare road name, "N/A", "UNASSIGNED",
         # house number 0, or a township-range legal description. It is not decided
@@ -721,7 +753,7 @@ class RealAuction:
             city=_title_city(m.group("city")) if m else "",
             state=state or self.state,
             zip=zip5,
-            case_number=fields.get("case #:", "").strip(),
+            case_number=case_number,
             opening_bid=normalize.parse_money(money),
             sale_time=times.get((host, sale_date), ""),
             place_of_sale=f"Online auction at {url_host}",
@@ -730,6 +762,9 @@ class RealAuction:
             raw={"item_id": item_id, "auction_type": atype, "host": host, "parcel_id": parcel,
                  "folio": folio, "assessed_value": fields.get("assessed value:", ""),
                  "certificate": fields.get("certificate #:", ""),
+                 "sale_id": sale_id, "parcels_all": parcels_all,
+                 "appraised_value": fields.get("appraised value:", ""),
+                 "case_status": fields.get("case status:", ""),
                  "judgment_or_opening_bid": money, "address_rows": vals,
                  "street_without_number": set_aside if no_number else ""},
         )
