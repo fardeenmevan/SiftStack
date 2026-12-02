@@ -209,10 +209,15 @@ def unverified_reason(listing) -> str:
     reason = (listing.raw or {}).get("review_reason")
     if reason:
         return reason
-    if not listing.zip:
-        return "no ZIP code; the source does not publish one and Smarty did not supply it"
-    if not listing.city:
-        return "no city; the source does not publish one and Smarty did not supply it"
+    sm = getattr(listing, "siftmap", None) or {}
+    if not listing.zip and not sm.get("zip"):
+        return "no ZIP code; the source does not publish one and neither Smarty nor SiftMap supplied it"
+    if not listing.city and not sm.get("city"):
+        return "no city; the source does not publish one and neither Smarty nor SiftMap supplied it"
+    raw = listing.raw or {}
+    if raw.get("siftmap_status") == "unmatched" and (raw.get("aliases") or raw.get("alias_city")):
+        return ("the notice prints more than one address for this property (a/k/a) and SiftMap "
+                "confirmed neither form; pick the one that is the real address")
     if not listing.county:
         return "no county; the source does not publish one and Smarty did not supply it"
     if (listing.smarty or {}).get("dpv_match_code") == "N":

@@ -380,6 +380,50 @@ def test_search_under_the_cap_is_read_in_one_window():
     assert len(rows) == 60 and http.calls == 3
 
 
+def test_ny_is_not_the_tail_of_a_city_name():
+    # "Stony Point, NY" read as city "Sto" and "Albany, NY" as "Alba": NY matched inside the word.
+    for text, city in (("Stony Point, NY 10980", "Stony Point"), ("Albany, NY 12206", "Albany"),
+                       ("Albany NY 12206", "Albany"), ("Rye, NY 10580", "Rye")):
+        assert ex._AFTER.match(", " + text).group("city") == city, text
+
+
+def test_alias_city_is_kept_apart_from_the_city():
+    a = ex.extract_address("premises known as 6234 Main Rd aka 6234 Main Road, Stafford aka Town of Stafford, NY 14143.")
+    assert a["city"] == "Stafford" and a["alias_city"] == "Stafford"
+    a = ex.extract_address("premises known as 5 Margo Court, Suffern a/k/a Airmont, NY 10901 All that certain")
+    assert (a["city"], a["alias_city"], a["zip"]) == ("Suffern", "Airmont", "10901")
+    # an alias STREET before the city must not become the city
+    a = ex.extract_address("premises known as 149-63 258th Street a/k/a Unit 149-63 258th Street, Unit 12, Rosedale, NY 11422")
+    assert "a/k/a" not in a["city"].lower()
+
+
+def test_upstate_and_federal_case_numbers():
+    for text, want in (("filed Judgment Index #EFC-2025-1294", "EFC-2025-1294"),
+                       ("Index No. EFCA2024-003478", "EFCA2024-003478"),
+                       ("Index No. EFCA2025001839", "EFCA2025001839"),
+                       ("filed Judgment Index #3 EF2025- 280591", "3EF2025-280591"),
+                       ("Civil Action No. 2:25-cv-05951-AMD-ARL", "2:25-CV-05951-AMD-ARL"),
+                       ("Index No. 62689/2024", "62689/2024"), ("Index #706472/2023", "706472/2023")):
+        assert ex.index_number(text) == want, (text, ex.index_number(text))
+
+
+def test_coop_notice_reads_the_shareholders_address_not_the_courthouse():
+    a = ex.extract_address("NOTICE OF FORECLOSURE SALE White Oak Cooperative Housing Corp. Name: Sue Ellen Dentini "
+                                "Address: Unit/Apt. 5C, 51 White Oak Street, New Rochelle, New York 10801 (the Premises) "
+                                "Sale at 158 Grand Street, White Plains, NY 10601")
+    assert (a["street"], a["city"], a["zip"]) == ("51 White Oak Street Apt 5C", "New Rochelle", "10801")
+    b = ex.extract_address("security for 447 shares and the Proprietary Lease to 125 Bronx River Rd, #6M, Yonkers, NY 10704 Sale held")
+    assert (b["street"], b["city"], b["zip"]) == ("125 Bronx River Rd Apt 6M", "Yonkers", "10704")
+
+
+def test_polish_street_fixes_display_without_moving_the_ledger_key():
+    P = ex.polish_street
+    assert P("111 BEDFORD CENTER Rd") == "111 Bedford Center Rd"
+    assert P("763E 217th St") == "763 E 217th St"
+    assert P("1254 Co. Rt. 22") == "1254 County Route 22" and P("1685 County Rte. 37") == "1685 County Route 37"
+    assert P("3105 NYS Route 9") == "3105 NYS Route 9" and P("108 W Green") == "108 W Green"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

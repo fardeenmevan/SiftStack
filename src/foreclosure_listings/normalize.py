@@ -308,6 +308,11 @@ def _expand_county_road(s: str) -> str:
         lambda m: _COUNTY_ROAD_WORD[m.group(1).upper()], s or "")
 
 
+_UNAMBIGUOUS_SUFFIX = frozenset({
+    "street", "avenue", "road", "drive", "lane", "court", "boulevard", "place", "terrace",
+    "parkway", "circle", "highway", "turnpike", "trail"})
+
+
 def standardize_street(street: str) -> str:
     """USPS-style display form of a street line, for the deliverable.
 
@@ -362,6 +367,11 @@ def standardize_street(street: str) -> str:
     # a suffix with no name at all. The same test leaves the genuinely
     # ambiguous "12 West Lane" alone, which is the right way to be wrong.
     name_from = 2 if last >= 2 and _k(tokens[1]) in _DIRECTIONAL else 1
+    # "38 South Street", "628 North Avenue": a SPELLED-OUT cardinal is the street's name, and the
+    # word after it is unmistakably the suffix. (A bare letter, "108 W Green", is still left alone.)
+    if (last == 2 and _k(tokens[1]) in ("north", "south", "east", "west")
+            and _k(tokens[2]) in _UNAMBIGUOUS_SUFFIX):
+        name_from = 1
     if not (suffix_at >= name_from + 1 and _k(tokens[suffix_at]) in _SUFFIX):
         suffix_at = -1
 

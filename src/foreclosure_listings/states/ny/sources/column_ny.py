@@ -303,9 +303,15 @@ def parse(docs, ctx) -> ParseOutcome:
         # change the street, and the case's other republications must still land
         # in the same group as the one that was reviewed.
         k_street, k_unit = normalize.extract_unit(e0.get("street", "")) if e0.get("street") else ("", "")
-        r["street"], r["unit"] = normalize.extract_unit(e["street"]) if e.get("street") else ("", "")
+        r["street"], r["unit"] = (normalize.extract_unit(extract.polish_street(e["street"]))
+                                  if e.get("street") else ("", ""))
         key = (history.group_key(county, e0.get("index_no", ""), k_street, k_unit, normalize.zip5(e0.get("zip", "")))
                if (e0.get("index_no") or k_street) else f"id|{n['id']}")
+        # Two different co-ops can read the same street (they both read the courthouse's), and with no
+        # case number nothing else tells them apart: the co-op's own name, the notice's first words, does.
+        if not e0.get("index_no") and "cooperative" in e0.get("flags", []):
+            key += "|" + "".join(c for c in extract.clean(n["text"])[:90].lower() if c.isalnum())
+        r["head"] = "".join(c for c in extract.clean(n["text"])[:90].lower() if c.isalnum())
         groups.setdefault(key, []).append(r)
 
     # A verdict on one republication settles the whole case: the other copies
@@ -314,7 +320,10 @@ def parse(docs, ctx) -> ParseOutcome:
         v = next((m for m in members if m["e"].get("verdict")), None)
         if v:
             for m in members:
-                if not m["e"].get("verdict"):
+                # Only a republication of the SAME notice inherits the answer: same case number, or the
+                # same opening words. A different notice that merely shares a street key does not.
+                same = (m["e0"].get("index_no") and m["e0"].get("index_no") == v["e0"].get("index_no"))                     or m["head"] == v["head"]
+                if not m["e"].get("verdict") and same:
                     m["e"] = {**v["e"], "index_no": m["e"].get("index_no") or v["e"].get("index_no", "")}
                     m["street"], m["unit"] = v["street"], v["unit"]
 
@@ -401,6 +410,7 @@ def parse(docs, ctx) -> ParseOutcome:
                 "publication_count": len(entry["publication_dates"]),
                 "sale_date_history": entry["sale_dates"], "sale_date_changed": bool(entry["changes"]),
                 "tax_parcel": e.get("tax_parcel", ""), "aliases": e.get("aliases", []),
+                "alias_city": e.get("alias_city", ""),
                 "flags": e.get("flags", []),
             },
             warnings=warnings,

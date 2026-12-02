@@ -218,7 +218,11 @@ def test_a_suffix_word_in_the_name_slot_is_not_a_suffix():
     assert S("5200 Avenue Q") == "5200 Avenue Q"
     assert S("3414 Ave Q") == "3414 Ave Q"
     assert S("108 W Green") == "108 W Green"
-    assert S("12 West Lane") == "12 West Lane"
+    # A SPELLED-OUT cardinal is the name and the next word is plainly the suffix: SiftMap stores
+    # "38 South St" and "628 North Ave" (NY corrections, 2026-12-02), so these abbreviate.
+    assert S("12 West Lane") == "12 West Ln"
+    assert S("38 South Street") == "38 South St"
+    assert S("628 North Avenue") == "628 North Ave"
 
 
 def test_county_roads_converge_on_smartys_spelling():

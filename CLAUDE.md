@@ -2091,6 +2091,28 @@ the repo is public).
 - Smarty is cancelled, so rows with no city/ZIP land in `Need_review_<date>.csv` as usual. No parcel is
   published in a form SiftMap's APN search knows, so the APN column is blank for NY.
 
+### New York: address-keyed SiftMap stage (2026-12-02, after Fardeen hand-corrected 127 rows)
+
+`src/foreclosure_listings/siftmap_address.py`, switched on by `SIFTMAP_ADDRESS = True` in a state pack
+(NY only). The parcel stage cannot help NY (no notice prints a parcel in SiftMap's shape), so every
+addressed listing is matched BY ADDRESS through `sift_address_check.match`, trying in order: the notice's
+spelling, a joined hyphen (`107-06` -> `10706`), a range as `41 Water St # 43` / first number only, each
+a/k/a street, then the a/k/a city. It attaches `listing.siftmap` (postal city, ZIP, unit, APN, SiftMap's
+street) and `canonicalize` ships that; it NEVER edits street/zip/city, which the ledger keys on, and
+`smarty.unverified_reason` reads `siftmap` so a row SiftMap completed is not held for a missing city/ZIP.
+An unmatched row that carries an a/k/a is held for review (neither form confirmed).
+- **Measured against the corrected file (125 rows, live):** street 115/125, city 121, ZIP 120, APN 112; 10
+  safe misses (ship as printed), 0 errors, ~3.3 s per uncached listing, misses cached 1 day, hits forever.
+- **The first live pass shipped 5 WRONG matches, which `plausible()` now refuses:** `41 Water St` Attica
+  matched Perry (county agreement is not location), `160-20` matched `160-06`, `5-7 Main St` matched
+  `5 W Main St`, `W 142nd St` matched `W 102nd St` (fuzzy name scores numbered streets 0.8+), plus condo
+  buildings where the notice omits the unit (`1055 Park Ave`, `64 Seven Springs`) match an arbitrary unit
+  and APN: unresolvable from the notice, a known limit. A notice with a wrong ZIP (16211, 10541) misses
+  rather than guesses. One APN is still wrong where SiftMap holds two records at `57 Main St`.
+- Same session: `Stony Point, NY` read as city "Sto" and `Albany` as "Alba" (NY matched inside the word),
+  two co-ops merged because both read the courthouse street (verdicts now copy only to the same notice),
+  upstate/federal case numbers (`EFC-2025-1294`, `2:25-cv-05951`) were unread, `a/k/a` leaked into the city.
+
 ## Auction List -> SiftMap Import (daily, manual upload)
 
 `src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.

@@ -106,8 +106,12 @@ _SEG_END = re.compile(
 
 _AFTER = re.compile(
     r"^[\s,.;:\-]*(?:(?:Village|Town|City|Hamlet)\s+of\s+)?"
-    r"(?P<city>[A-Za-z][A-Za-z .'\-]{1,38}?)\s*[,.]?\s*"
-    r"(?:(?:NY|N\.Y\.|New\s+York)\b[.,\s]*(?P<zip>\d{5})?|(?P<zip2>\d{5})\b)", re.I)
+    r"(?P<city>[A-Za-z][A-Za-z ./'\-]{1,50}?)\s*[,.]?\s*"
+    r"(?:(?<![A-Za-z])(?:NY|N\.Y\.|New\s+York)\b[.,\s]*(?P<zip>\d{5})?|(?P<zip2>\d{5})\b)", re.I)
+# "Stafford aka Town of Stafford", "Suffern a/k/a Airmont": the first name is kept and the other is
+# carried as an alias for a human (or SiftMap) to pick. It must never be glued into the city, and
+# NY must not be matched as the tail of a word (it turned Stony Point into "Sto", Albany into "Alba").
+_CITY_ALIAS = re.compile(r"^(?P<c>.+?)\s+(?:a\s*/\s*k\s*/\s*a|k\s*/\s*a|aka)\s+(?P<a>.+)$", re.I)
 _BOROUGH = re.compile(r"borough\s*[:\-]?\s*(Brooklyn|Manhattan|Bronx|Queens|Staten\s+Island)", re.I)
 _ZIP_ANY = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
 
@@ -138,13 +142,29 @@ def _case_city(s: str) -> str:
     return s.title() if s.isupper() else s
 
 
+_COOP_ADDR = (
+    re.compile(r"Address:\s*(?:Unit|Apt)\.?\s*/?\s*(?:Apt\.?)?\s*#?\s*(?P<unit>[\w-]+)\s*,\s*"
+               r"(?P<street>\d[^,]{3,60}?),\s*(?P<city>[A-Za-z .'\-]+?),\s*(?:New\s+York|NY)\s*(?P<zip>\d{5})?", re.I),
+    re.compile(r"Proprietary\s+Lease\s+to\s+(?P<street>\d[^,]{3,60}?),\s*#?(?P<unit>[\w-]+)\s*,\s*"
+               r"(?P<city>[A-Za-z .'\-]+?),\s*(?:New\s+York|NY)\s*(?P<zip>\d{5})?", re.I),
+)
+
+
 def extract_address(text: str) -> dict:
     """First street address that follows a premises cue, or {}.
 
     Cue-anchored on purpose: the courthouse, the law firm and the lender all
     have street addresses in the same notice and none of them is the property.
+    Co-op notices state the shareholder's address outright and are read first:
+    without that rule two different co-ops both read the courthouse's street.
     """
     t = clean(text)
+    for _p in _COOP_ADDR:
+        cm = _p.search(t)
+        if cm:
+            return {"street": re.sub(r"\s+", " ", cm.group("street")).strip(" ,.") + " Apt " + cm.group("unit"),
+                    "city": _case_city(cm.group("city")), "zip": cm.group("zip") or "",
+                    "aliases": [], "alias_city": ""}
     cues = list(_STRONG_CUES.finditer(t)) + [
         c for c in _WEAK_CUES.finditer(t) if not _VENUE.search(t[max(0, c.start() - 90): c.start()])]
     strong_ends = {c.end() for c in _STRONG_CUES.finditer(t)}
@@ -177,7 +197,7 @@ def extract_address(text: str) -> dict:
             street = (street + " " + ext.group(0).strip()).strip(" ,.")
             end += ext.end()
         after = re.sub(r"\((?:Town|Village|City|Hamlet)\s+of[^)]*\)", " ", window.lstrip(" :,-")[end:end + 110])[:90]
-        city, zip_ = "", ""
+        city, zip_, alias_city = "", "", ""
         # "97 Route 139 a/k/a 97 Primrose Street, Somers, NY": step over the alias.
         al = re.match(r"\s*,?\s*(?:a\s*/\s*k\s*/\s*a|k\s*/\s*a|aka)\s+", after, re.I)
         if al:
@@ -187,6 +207,12 @@ def extract_address(text: str) -> dict:
         am = _AFTER.match(after)
         if am:
             city = _case_city(am.group("city"))
+            if re.match(r"(?:a\s*/\s*k\s*/\s*a|k\s*/\s*a|aka)\b", city, re.I):
+                city = ""                      # "...a/k/a Unit 149-63 258th Street, Rosedale": an alias street, not a city
+            cm = _CITY_ALIAS.match(city)
+            if cm:
+                city = _case_city(cm.group("c"))
+                alias_city = _case_city(re.sub(r"^(?:Village|Town|City|Hamlet)\s+of\s+", "", cm.group("a"), flags=re.I))
             zip_ = am.group("zip") or am.group("zip2") or ""
             if re.fullmatch(r"(ny|n\.y\.|usa|county|city|state)", city, re.I)                     or re.search(r"\b(county|state)\s+of\b", city, re.I):
                 city = ""
@@ -201,7 +227,7 @@ def extract_address(text: str) -> dict:
         rest = t[cue.end() + end: cue.end() + end + 160]
         more = [re.sub(r"\s+", " ", a.group("street")).strip(" ,.")
                 for a in STREET_RE.finditer(rest)][:2]
-        return {"street": street, "city": city, "zip": zip_, "aliases": more}
+        return {"street": street, "city": city, "zip": zip_, "aliases": more, "alias_city": alias_city}
     return {}
 
 
@@ -284,8 +310,10 @@ def extract_sale(text: str) -> dict:
 # ── other identifiers ──────────────────────────────────────────────────
 
 _INDEX = re.compile(
-    r"(?:index|case|docket)\s*(?:no\.?|number|#)?\s*[:.#]?\s*(?:no\.?\s*)?"
-    r"([A-Z]{0,3}\s?\d[\dA-Za-z]*(?:\s*[-/]\s*[\dA-Za-z]+){0,3})", re.I)
+    r"(?:index|case|docket|civil\s+action)\s*(?:no\.?|number|#)?\s*[:.#]?\s*(?:no\.?\s*)?"
+    r"(\d:\d{2}-cv-\d+(?:-[A-Z]+)*"                        # federal: 2:25-cv-05951-AMD-ARL
+    r"|\d?\s?[A-Z]{2,5}-?\d{4}-?\s?\d{3,7}"                # upstate: EFCA2025-002815, EFC-2025-1294, 3 EF2025- 280591
+    r"|[A-Z]{0,3}\s?\d[\dA-Za-z]*(?:\s*[-/]\s*[\dA-Za-z]+){0,3})", re.I)
 _PARCEL = re.compile(
     r"(?:tax\s+(?:map\s+)?(?:parcel|id|account)|parcel\s+(?:id|no\.?|number)|"
     r"tax\s+map\s+(?:no\.?|number))\s*(?:no\.?|#|:)?\s*"
@@ -349,3 +377,18 @@ def extract(text: str) -> dict:
         "plaintiff": plaintiff(text), "court_county": court_county(text),
         "missing": missing,
     }
+
+
+_KEEP_UPPER = re.compile(r"^(?:[NSEW]{1,2}|NYS|NY|US|[IVX]+|\d.*)$")
+
+
+def polish_street(street: str) -> str:
+    """Display clean-up for shapes this source prints; never changes which house it is."""
+    s = re.sub(r"\s+", " ", street or "").strip()
+    s = re.sub(r"^(\d+)([NSEW])\s", lambda m: f"{m.group(1)} {m.group(2)} ", s)           # 763E 217th St
+    s = re.sub(r"\b(?:Co|Cty|County)\.?\s+(?:Rt|Rte|Route)\.?\s*(?=\d)", "County Route ", s, flags=re.I)
+    out = []
+    for tok in s.split(" "):
+        core = tok.strip(".,#")
+        out.append(tok.title() if (len(core) > 1 and core.isupper() and not _KEEP_UPPER.match(core)) else tok)
+    return " ".join(out)

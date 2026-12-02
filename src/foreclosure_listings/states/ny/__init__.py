@@ -19,6 +19,10 @@ from foreclosure_listings.models import SourceSpec
 
 STATE = "NY"
 
+# The notices publish no parcel in SiftMap's shape, so listings are matched by address instead
+# (siftmap_address.py): postal city, ZIP, unit, APN and SiftMap's own street come from there.
+SIFTMAP_ADDRESS = True
+
 SOURCES = [
     SourceSpec(
         key="column_ny",

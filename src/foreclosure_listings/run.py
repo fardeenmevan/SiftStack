@@ -44,6 +44,7 @@ from foreclosure_listings import (  # noqa: E402
     ledger as ledger_mod,
     normalize,
     registry,
+    siftmap_address as siftaddr_mod,
     siftmap_resolve as siftmap_mod,
     smarty as smarty_mod,
     snapshots,
@@ -302,6 +303,23 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     if sift.unavailable:
         logger.error("siftmap: %s", sift.notes[0] if sift.notes else "SiftMap unreachable")
 
+    # Address-keyed SiftMap check, for states whose notices carry no parcel in SiftMap's shape (NY).
+    # Attaches the postal city, ZIP, unit, APN and SiftMap's own street; it never edits the fields
+    # the ledger keys on.
+    addr_stats = siftaddr_mod.AddressStats(skipped=True)
+    if registry.siftmap_address(state):
+        kept, addr_dropped, addr_stats = siftaddr_mod.resolve(
+            kept, state=state, cache=siftaddr_mod.AddressCache(siftaddr_mod.default_cache_path()))
+        if extra_filtered is not None:
+            extra_filtered.extend(addr_dropped)
+        if not addr_stats.skipped:
+            logger.info("siftmap address: %d checked (%d live, %d cached), %d matched %s, %d unmatched, "
+                        "%d land dropped, %d errors", addr_stats.candidates, addr_stats.looked_up,
+                        addr_stats.cached, addr_stats.matched, addr_stats.by_route, addr_stats.unmatched,
+                        addr_stats.land_dropped, addr_stats.errors)
+        if addr_stats.notes:
+            logger.error("siftmap address: %s", addr_stats.notes[0])
+
     cache = smarty_mod.SmartyCache(smarty_mod.default_cache_path())
     stats = smarty_mod.resolve(kept, cache=cache, state=state,
                                only_incomplete=not verify_all)
@@ -396,6 +414,12 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         "shipped": len(to_ship),
         "ledger_entries": len(book.entries),
         "combined": combined,
+        "siftmap_address": {"candidates": addr_stats.candidates, "looked_up": addr_stats.looked_up,
+                            "cached": addr_stats.cached, "matched": addr_stats.matched,
+                            "unmatched": addr_stats.unmatched, "land_dropped": addr_stats.land_dropped,
+                            "errors": addr_stats.errors, "skipped": addr_stats.skipped,
+                            "unavailable": addr_stats.unavailable, "by_route": addr_stats.by_route,
+                            "notes": addr_stats.notes},
         "siftmap": {"candidates": sift.candidates, "looked_up": sift.looked_up,
                     "cached": sift.cached, "matched": sift.matched,
                     "land_dropped": sift.land_dropped, "filled": sift.filled,

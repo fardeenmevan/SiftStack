@@ -63,6 +63,12 @@ def rate_limits(state: str) -> dict:
     return dict(getattr(mod, "RATE_LIMITS", {}) or {})
 
 
+def siftmap_address(state: str) -> bool:
+    """True when a state pack asks for the address-keyed SiftMap stage (sources with no usable parcel)."""
+    mod = importlib.import_module(f"{_PACK_ROOT}.{(state or '').strip().lower()}")
+    return bool(getattr(mod, "SIFTMAP_ADDRESS", False))
+
+
 def load_adapter(spec: SourceSpec):
     """Import the module implementing one source.
 
