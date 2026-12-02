@@ -2037,6 +2037,60 @@ could not resolve by APN even when the dashes were right. Fixes, all verified:
   It also garbles if the import file was edited in place. Read the cases it adds before trusting `--check`.
   Regression numbers: before 60 correct / 0 wrong / 34 missed of 94; after 68 / 0 / 36 of 104 (10 new cases).
 
+## Foreclosure Listings: New York, read from newspaper notices (2026-12-02)
+
+Sixth state pack, `states/ny/`, ONE source: `column_ny`. New York has no firm or court listing
+(foreclosure is judicial; the referee's notice of sale is published in local papers), so this reads the
+notices on `newyork.column.us`. `run.py --state NY`; `python src/foreclosure_listings/states/ny/review.py`
+is the review lane. 33 offline tests: `tests/test_foreclosure_listings_ny.py` (synthetic notices only,
+the repo is public).
+
+- **The site is a Next.js shell over an OPEN JSON API**: `POST api.column.us/v1/column/default/search/public-notices`
+  with `{search, allFilters:[{publishedtimestamp:{from,to}},{state:["New York"]}], sort, pageSize:20, current}`.
+  No login, cookie or captcha, and each result carries the FULL notice text (PDF notices too: the text is
+  already extracted, so no PDF download was needed), county, publish timestamp, `pdfurl` and `id`. A
+  per-notice link is `https://newyork.column.us/?activeNotice=<id>` (used in Notes).
+- **`noticetype` is useless as a filter**: most foreclosure sales are filed as "Legal Notice" (the UI's
+  Foreclosure Sale / Sheriff Sales picks miss them). Three keyword searches ("foreclosure", "notice of sale",
+  "referee") together cover every sale notice found in a sweep of 1,813 notices; `extract.is_sale_notice`
+  then separates sales from summonses (a summons mentions a mortgaged premises and sells nothing), liens,
+  liquor licences and the rest. Measured: ~840 sale notices in 20 days, ~320 distinct cases.
+- **THE API WILL NOT PAGE PAST 2,000 RESULTS** per search (2,567 declared, 2,000 readable) and sorting is by
+  publication DAY only, so rows can swap between pages. `_search_complete` splits by day up front when the
+  declared total is over 1,900 and asserts unique rows == declared total, else it raises. Reading to the cap
+  first cost 13 minutes.
+- **Only notices with BOTH a property address and a sale date ship.** Case-number-only, parcel-only and
+  metes-and-bounds notices are FILTERED with that reason, never guessed. Co-op apartment share sales DO have an
+  address and a date and are kept (unit goes in the street line).
+- **PUBLICATION HISTORY (Fardeen, 2026-12-02).** Each weekly republication is its own record, so grouping by
+  county + index number gives, per case: `first_published`, every publication date, every sale date with the
+  publication that first announced it, and every change. Persisted in `_state/ny_notice_history.json` and merged
+  back in at parse time from a RawDoc, so replays stay deterministic. First run looks back 28 days (a notice
+  runs ~4 weeks) so `first_published` is the real first date, though only cases published on/after
+  2026-11-13 ship. Written to `new_york_notice_history_<date>.csv` in the run folder and a cumulative
+  `output/foreclosure_listings/New York/New_York_Notice_History.csv`. **It is deliberately NOT added to the
+  skip-trace file**: those columns are the agreed format. The newest publication sets the sale date; a date
+  that RETURNS after a different one (two papers disagreeing) is flagged CONFLICT, never silently resolved.
+  The ledger still re-ships a moved sale as a new lead.
+- **Case numbers are printed inconsistently** ("E2025" vs "E2025-1360CV" in one paper); within a county the
+  shorter is a prefix of the longer and folds into it. A verdict changes a notice's street, so grouping keys
+  come from the TEXT, never the verdict, and a verdict on one republication settles the whole case.
+- **Strong cues beat weak ones.** "premises known as" names the property; "located at" and bare "known as"
+  also introduce the COURTHOUSE, and a Queens notice shipped 88-11 Sutphin Blvd (the courthouse) until weak
+  cues were demoted and courthouse words just before one disqualify it.
+- **NO ANTHROPIC API KEY, ON PURPOSE (Fardeen).** Regex reads ~99% of sale notices. What it cannot (co-op
+  sales, long-form notices, a street with no suffix) goes to `_state/ny/review_queue.jsonl`; Claude, in the
+  Claude Code session on the existing subscription, reads them and writes verdicts:
+  `review.py --export`, then `review.py --apply verdicts.json`, then `run.py --state NY --replay <date>`.
+  `review.validate` refuses a street with no house number, a courthouse/law-office street, an implausible
+  date: Claude's answer is not trusted any more than regex. Sonnet for the first run; revisit after volume is
+  known (about 20 daily notices, 1-3 needing review).
+- `commit_run` is a new OPTIONAL adapter hook (run.py calls it only after the deliverable was written and
+  checked, never on a replay or an integrity failure): history, review queue and the fetch cursor advance only
+  when a run really shipped. Later runs fetch cursor minus 7 days.
+- Smarty is cancelled, so rows with no city/ZIP land in `Need_review_<date>.csv` as usual. No parcel is
+  published in a form SiftMap's APN search knows, so the APN column is blank for NY.
+
 ## Auction List -> SiftMap Import (daily, manual upload)
 
 `src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.

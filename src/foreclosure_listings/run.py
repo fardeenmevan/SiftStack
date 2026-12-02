@@ -518,6 +518,7 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
                 writers.state_name(state), len(active), window_start, lead_days)
 
     all_rejects, all_filtered, kept = [], [], []
+    committable = []     # (spec, outcome) for sources that ran ok; see commit_run below
 
     # Optional parallel fetch. Each source gets its OWN HttpTransport (own session,
     # own cookies, own pacing clock): the RealAuction sites are stateful (preview a
@@ -572,6 +573,7 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
             # handled. Same discipline as ftm_runner's _revert_seen.
             if sr.status == "ok":
                 kept.extend(outcome.listings)
+                committable.append((spec, outcome))
 
         level = logging.INFO if sr.ok else logging.ERROR
         logger.log(level, "   %s: %s  %d rows -> %d kept, %d rejected, %d filtered  %s",
@@ -605,6 +607,23 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
     except Exception as exc:
         logger.exception("building the skip-trace file failed")
         result.integrity_errors.append(f"skip-trace build failed: {exc}")
+
+    # A source may keep state that must only advance when the run really
+    # shipped (New York's publication history, review queue and fetch cursor).
+    # The hook runs here, after the deliverable was written and checked, so a
+    # failed run leaves that state untouched, same discipline as the ledger.
+    if not result.integrity_errors and not replay:
+        for spec, outcome in committable:
+            try:
+                adapter = registry.load_adapter(spec)
+                hook = getattr(adapter, "commit_run", None)
+                if callable(hook):
+                    for p in hook(outcome, run_date=run_date, out_dir=out_dir) or []:
+                        logger.info("%s: wrote %s", spec.key, p)
+            except Exception as exc:
+                logger.exception("%s: commit_run failed", spec.key)
+                result.sources[[s.key for s in result.sources].index(spec.key)].warnings.append(
+                    f"commit_run failed: {exc}")
 
     writers.write_rejects(all_rejects, out_dir)
     writers.write_filtered(all_filtered, out_dir, window_start)

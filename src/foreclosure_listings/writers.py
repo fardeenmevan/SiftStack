@@ -39,7 +39,7 @@ RUN_LOG = STATE_ROOT / "runs.jsonl"
 SKIPTRACE_ROOT = ROOT / "SkipTrace"
 
 STATE_NAMES = {
-    "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "OH": "Ohio", "MS": "Mississippi", "TN": "Tennessee",
+    "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "NY": "New York", "OH": "Ohio", "MS": "Mississippi", "TN": "Tennessee",
     "TX": "Texas", "IL": "Illinois", "FL": "Florida", "LA": "Louisiana",
     "SC": "South Carolina", "NC": "North Carolina", "AR": "Arkansas",
 }
