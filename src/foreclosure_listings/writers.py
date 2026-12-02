@@ -453,14 +453,13 @@ def _apn(l) -> str:
     """
     from foreclosure_listings import siftmap_resolve
 
-    if (l.state or "").upper() == "OH":
-        # Ohio: SiftMap's own stored APN when the parcel matched, else the county's number
-        # rewritten into SiftMap's shape (states/oh/apn_formats.py), so the file imports by APN.
-        from foreclosure_listings.states.oh import apn_formats
-
-        own = siftmap_resolve.parcel_of(l)
-        return ((l.siftmap or {}).get("apn", "")
-                or apn_formats.to_siftmap(l.county, own) or own or "")
+    own = siftmap_resolve.parcel_of(l)
+    variants = siftmap_resolve.state_variants(l.state, l.county, own) if own else []
+    if variants or (l.state or "").upper() in ("OH", "FL"):
+        # Ohio and Florida: SiftMap's own stored APN when the parcel matched, else the county's
+        # number rewritten into SiftMap's shape (states/<st>/apn_formats.py), so the file imports
+        # by APN. A county with no verified format keeps the county's own number.
+        return (l.siftmap or {}).get("apn", "") or (variants[0] if variants else "") or own or ""
     return siftmap_resolve.parcel_of(l) or (l.siftmap or {}).get("apn", "") or ""
 
 

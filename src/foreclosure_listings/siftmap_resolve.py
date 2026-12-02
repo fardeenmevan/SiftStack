@@ -147,8 +147,12 @@ def parcel_of(listing) -> str:
 
 def state_variants(state: str, county: str, apn: str) -> list:
     """The parcel in the shape SiftMap stores for this county, when the state pack knows it."""
-    if (state or "").upper() == "OH":
+    code = (state or "").upper()
+    if code == "OH":
         from foreclosure_listings.states.oh import apn_formats
+        return apn_formats.variants(county, apn)
+    if code == "FL":
+        from foreclosure_listings.states.fl import apn_formats
         return apn_formats.variants(county, apn)
     return []
 

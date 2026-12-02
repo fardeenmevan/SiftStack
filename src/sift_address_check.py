@@ -168,6 +168,10 @@ def apn_variants(a):
     out = [a, re.sub(r"[^A-Za-z0-9]", "", a), re.sub(r"[-\s]", "", a)]
     out += [x[:-1] for x in list(out) if len(x) > 6 and x[-1].isalpha()]              # 036062-0000R -> 036062-0000
     out += ["0" + x for x in list(out) if x.isdigit()]
+    # SiftMap's APN search is case-sensitive and stores letters in lowercase ("49-41-11-af-0240"
+    # is found, "49-41-11-AF-0240" is not), so every variant with a letter is also tried lowercased.
+    # Appended last, so the order of the existing tries (and every existing match) is unchanged.
+    out += [x.lower() for x in list(out) if x != x.lower()]
     seen, r = set(), []
     for x in out:
         if x and x not in seen: seen.add(x); r.append(x)
@@ -189,8 +193,17 @@ def quick(street, city, state, z):
         return c, ca, detail(c["id"]), "quick"
     return None
 
+def state_apn_variants(apn, state, county):
+    """The parcel in the shape SiftMap stores for this county, where a state pack has verified it
+    (Ohio, Florida: foreclosure_listings/states/<st>/apn_formats.py). Empty when unknown."""
+    try:
+        from foreclosure_listings import siftmap_resolve
+        return siftmap_resolve.state_variants(state, county, apn)
+    except Exception:
+        return []
+
 def by_apn(apn, state, county):
-    for v in apn_variants(apn):
+    for v in list(dict.fromkeys(state_apn_variants(apn, state, county) + apn_variants(apn))):
         for c in ac(v, 6):
             ca = split_addr(c.get("address"))
             if not ca or ca["state"] != state: continue

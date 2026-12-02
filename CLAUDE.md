@@ -1969,6 +1969,37 @@ flag, below), no rejects; 586 live listings across the RealAuction counties at w
   was read by counting calendar day cells.
 - Tests: `tests/test_foreclosure_listings_oh.py` (11, offline). `normalize` and `writers` know "Ohio".
 
+### Parcel formats, Ohio AND Florida (2026-12-02, Fardeen)
+
+**SiftMap's APN search is CASE-SENSITIVE and stores letters LOWERCASE.** `49-41-11-af-0240` finds
+the Tamarac parcel, `49-41-11-AF-0240` finds nothing, and so does the county's own `494111-AF-0240`.
+The Sift address check had never tried a lowercase form, which is why Broward and Cuyahoga review rows
+could not resolve by APN even when the dashes were right. Fixes, all verified:
+- `sift_address_check.apn_variants` appends a lowercase twin of every variant that has a letter (last,
+  so every earlier try and every existing match is unchanged). `by_apn` tries the state's verified shape first
+  (`state_apn_variants`).
+- `foreclosure_listings/apn_shape.py` is the shared engine: `{"templates": {alnum_length: template},
+  "identity": bool, "lower": bool}`. `states/oh/apn_formats.py` and `states/fl/apn_formats.py` hold the tables;
+  `siftmap_resolve.state_variants(state, county, apn)` is the one entry point for both, used by the pipeline's
+  SiftMap lookup, the check, and `writers._apn` (the APN column now carries SiftMap's shape for OH and FL;
+  a county with no verified format keeps the county's own number).
+- **Florida: 45 counties verified from 2,153 pairs** (Citrus and Sumter keyed by county, not by source) (2,121 from the 2026-12-02 run's snapshots + the
+  SiftMap cache, free, plus closed sales for Gulf, Monroe, Jackson, Walton). 25 counties print the parcel exactly
+  as SiftMap stores it (identity), 20 need a rewrite (Broward `474233100360` -> `47-42-33-10-0360`, Escambia,
+  Hillsborough `0037250000` -> `003725-0000`, Manatee, Orange, Palm Beach, Polk, Sarasota, St. Johns, Volusia
+  ...). In every county the characters are the same; only separators and case differ. **Marion's own grouping
+  varies, so it is identity, not a template.** Unmapped, nothing guessed: Brevard, Calhoun, Hernando,
+  Suwannee (no verified pair; their closed-sale lookups matched nothing). Reference table: `output/foreclosure_listings/Florida_APN_Formats.csv`.
+- **Ohio Cuyahoga condos carry a trailing letter**: `64930816C` -> `649-30-816c` (template length 9, lowercase),
+  verified 4 of 4 (`731-03-856c`, `121-04-806c`, `786-02-807c`, `649-30-816c`). Those parcels are condo units, so
+  the address route fails and only the APN route finds them.
+- A pair only counts when the SiftMap record has the same characters AND the same county. A county with fewer
+  than 3 pairs, or whose samples disagree, gets no entry. `tests/test_apn_formats.py` (8) replays every pair.
+- **`sift_address_learn --learn` pairs rows by the auction URL**, and two Broward tax-deed rows share one URL, so
+  the second correction was attached to the wrong source row (a bogus "6175 NW 57th St -> 3651 Environ" case).
+  It also garbles if the import file was edited in place. Read the cases it adds before trusting `--check`.
+  Regression numbers: before 60 correct / 0 wrong / 34 missed of 94; after 68 / 0 / 36 of 104 (10 new cases).
+
 ## Auction List -> SiftMap Import (daily, manual upload)
 
 `src/sift_address_check.py` checks a "PF Xome Auction-com List <date>_SkipTrace.csv" against SiftMap and writes `output/Sift_Imports/<base>_Sift_Import.csv` (upload-ready) and `<base>_Need_Review.csv` (reason per row). Read-only against DataSift; Fardeen uploads by hand. `src/sift_address_learn.py` is the improvement loop: `--learn <his corrected _Sift.csv>` turns the rows he fixed by hand into regression cases (`tests/fixtures/sift_address_cases.tsv`), `--check` re-runs them. Run `--check` before and after any matcher change; a WRONG match is worse than a miss. Rules (APN-first, exact unit, county-verified location, suffix-agnostic names): top docstring of `sift_address_check.py`.
