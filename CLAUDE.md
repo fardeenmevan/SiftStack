@@ -1915,6 +1915,18 @@ shipped 0. `run.py --state FL`, runbook section "Florida, county by county".
 - **Collier (48th FL source, 2026-11-29) is NOT RealAuction.** `sources/collier.py`: the clerk's ShowCaseWeb JSON API (anonymous `Public` token, no captcha) gives sale days, case numbers (the calendar's declared count equals DISTINCT case numbers, not rows) and plaintiff/defendants, but NO address. Addresses come from joining defendants to the appraiser's free bulk `int_parcels_csv` (owner `LAST, FIRST`, site address, UseCode); the appraiser's `llms.txt`/`robots.txt` forbid scripting the Property Search beyond 1 parcel per 10 s and allow each bulk file ONCE per day per IP, so it is cached in `output/foreclosure_listings/_state/collier` and never re-downloaded the same day. Land-only parcels are dropped; ties are `ambiguous` and filtered with candidates in `raw`. First live run: 60 cases (7 sale days + later ones), 40 addressed. `python -m foreclosure_listings.states.fl.sources.collier --cases` writes the case list CSV on its own. Tests: `tests/test_foreclosure_listings_collier.py` (15). **Daily behavior (Fardeen, 2026-11-29): only NEW cases are resolved.** Every resolved case is remembered in `_state/collier/case_cache.json` (unmatched ones retried after 14 days); a normal day fetches parties for new cases only and downloads nothing, reusing any owner roll up to 7 days old (measured: second run 0 new, 38 s). Operator-confirmed addresses go in `_state/collier/manual_matches.csv` (`case_number` base, parcel, street, unit, city, zip, owner) and always win. Notes use the standard form with `cms.collierclerk.com`. Matching happens in `fetch` and the result is the `resolved` snapshot, so `--replay` re-renders results but does not re-match.
 **Okaloosa + Sumter (sources 49-51, 2026-11-29).** `okaloosa` is Bid4Assets (`/OkaloosaFL/calendar`, helpers reused from `citrus_bid4assets`): the grid Address is unreliable, so each live auction's page is read; some auctions publish NO address (case caption + legal description only) and are filtered, and a caption that merely starts with digits ("21st MORTGAGE CORPORATION vs. ...") is rejected by `_is_street`. No parcel is published, so SiftMap is address-only. `sumter` is one static card page (Status/Sale Date/Case Number/Parties/Address); addresses come as two commas, none, or one comma after the city ("... THE VILLAGES, FL"), split on a known Sumter city list. `sumter_tax_deeds` is a Vue shell: the sales are JSON in the `:taxdeeds` attribute of a `<tax-deed-sales>` component (cert, file, parcel, owner, opening_bid, status, iso_sale_date, link, notes). A first plain read of the cards wrongly saw "no sales" (a missing component is now a shape error, not an empty month). No street is published, only parcel + owner, so rows go street-less through the SiftMap parcel step: 3 of 10 resolved on 2026-11-29; SiftMap holds no record for the other 7 (alphanumeric Sumter parcels like G29A334 and one dashed one, F01-115), which are filtered unless an operator supplies the address in `_state/sumter/manual_parcels.csv` (`parcel, street, city, zip`; carried into the run as a snapshot). 2026-11-29: 6 of the 7 were supplied by hand (F01-115 left out) and ship with the sale's own page as the Notes URL. Sumter robots.txt allows `*` but names AI crawlers; this client is neither. First run at `--lead-days 6`: Okaloosa 9 + Sumter 4 shipped into the same day's Florida file as Collier (48 rows). Tests: `tests/test_foreclosure_listings_okaloosa_sumter.py` (16).
 
+- **Florida's aggregate request rate, measured (2026-12-02), and why it is NOT capped.** From the per-request
+  timestamps of a clean 4-worker run (1,223 requests, 51 sources, 23.9 min): **0.85 req/s overall;
+  `realforeclose.com` 803 requests, mean 0.58/s, busiest 10 s 1.3/s; `realtaxdeed.com` 340 requests, mean
+  0.24/s, busiest 10 s 0.9/s; `www.bid4assets.com` 60 requests.** No single host got more than 57 requests
+  (Orange). The 46 county hosts are subdomains of two domains, so each domain is one rate bucket. Fardeen's call:
+  Florida works as it is, so `states/fl` sets no `RATE_LIMITS` and `tests/test_foreclosure_listings_parallel.py`
+  asserts that. If a real rate-limit problem ever appears, the starting point is `{"realforeclose.com": 0.5,
+  "realtaxdeed.com": 0.5}` (2 req/s per domain, above the measured peak; replaying the run's timestamps delays
+  about 19% of requests for roughly 2 minutes in total). **The all-FL 403 on 2026-12-02 was an IP that was already
+  blocked, not the request rate** (a new IP worked immediately with the same 4 workers and no cap), so a wall of
+  403s from every host at the same second is an egress problem: change the IP, do not add pacing.
+
 ## Foreclosure Listings: Ohio, 88 counties (2026-12-02)
 
 Fifth state pack, `states/oh/`: **87 counties on `<county>.sheriffsaleauction.ohio.gov` plus Stark
@@ -1967,6 +1979,23 @@ flag, below), no rejects; 586 live listings across the RealAuction counties at w
   is quiet, not broken. Always-busy (an empty calendar fails): Cuyahoga, Franklin, Hamilton, Summit,
   Montgomery, Lucas, Butler, Lorain, Lake. Every other county may be empty; the adapter still proves the page
   was read by counting calendar day cells.
+- **Parallel by default, and safe (`DEFAULT_WORKERS["OH"] = 4`, 2026-12-02, Fardeen).** Serial Ohio is 363
+  requests over ~25 minutes. The risk of parallelism is the AGGREGATE request rate, and all 87 county sites
+  are subdomains of ONE domain on one load balancer, so they share a rate bucket and `--workers` alone does
+  not protect it (per-worker pacing multiplies by the worker count). Three guards, each tested offline
+  (`tests/test_foreclosure_listings_parallel.py`, 8):
+  - **`transports.DomainLimiter`**: one limiter per run, shared by every worker's `HttpTransport`, a floor on
+    the gap between ANY two requests to a host suffix. A state pack asks for it with `RATE_LIMITS` (Ohio:
+    `{"sheriffsaleauction.ohio.gov": 1.0}`, about 1 request per second across the whole domain, retries
+    included); `registry.rate_limits(state)` reads it. States with no `RATE_LIMITS` are unchanged.
+  - **`run.RefusalBreaker`**: the first source the site refuses (403/429/challenge, status `blocked`) stops
+    every source that has not STARTED. They report `blocked` ("circuit breaker"), exit 3, never reach the
+    ledger, and are offered again next run. A plain parse failure does not trip it.
+  - **`Retry-After`** on a 429/5xx is honored (seconds, capped at 60) ahead of the exponential guess.
+  Measured, same day, 88 of 88 sources: serial ~25 min; 4 workers unthrottled ~5 min (~1.2 req/s, no block);
+  **4 workers with the cap ~8 min, 363 requests, mean 0.64 req/s, 10 requests in the busiest 10 seconds, zero
+  403/429, rows identical to the serial run on all 88 sources.** The cap, not the worker count, sets the
+  speed: more than ~4 workers buys nothing. **Florida is deliberately NOT capped** (see the Florida section above for its measured baseline).
 - Tests: `tests/test_foreclosure_listings_oh.py` (11, offline). `normalize` and `writers` know "Ohio".
 
 ### Parcel formats, Ohio AND Florida (2026-12-02, Fardeen)
@@ -1990,6 +2019,14 @@ could not resolve by APN even when the dashes were right. Fixes, all verified:
   ...). In every county the characters are the same; only separators and case differ. **Marion's own grouping
   varies, so it is identity, not a template.** Unmapped, nothing guessed: Brevard, Calhoun, Hernando,
   Suwannee (no verified pair; their closed-sale lookups matched nothing). Reference table: `output/foreclosure_listings/Florida_APN_Formats.csv`.
+- **The six unmapped counties are a DIFFERENT kind of problem, and Fardeen has parked them (2026-12-02).**
+  Brevard, Calhoun, Hernando, Suwannee (FL) and Warren, Mercer (OH) do not publish a number that can be
+  reformatted into SiftMap's: their "Parcel ID" is a different identifier. Worked example, 900 Palm St, Cocoa FL
+  32927: the Brevard auction says `2302009` (a tax account number), SiftMap stores the real parcel
+  `23-35-13-01-00011.0-0008.00`, and the assessor prints a third form, `23-35-13-01-11-8`. Do not look for a
+  pattern; the only route is a lookup (account number -> parcel) from the assessor or from verified records.
+  Fardeen will supply verified records (auction number, address, SiftMap APN); add an entry only when 3 or more
+  agree. Until then these match by address only, and a wrong APN match is never forced.
 - **Ohio Cuyahoga condos carry a trailing letter**: `64930816C` -> `649-30-816c` (template length 9, lowercase),
   verified 4 of 4 (`731-03-856c`, `121-04-806c`, `786-02-807c`, `649-30-816c`). Those parcels are condo units, so
   the address route fails and only the APN route finds them.

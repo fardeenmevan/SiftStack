@@ -55,6 +55,62 @@ def _looks_challenged(body: bytes) -> bool:
     return any(m in head for m in _CHALLENGE_MARKERS)
 
 
+def _retry_delay(resp, attempt: int) -> float:
+    """Seconds to wait before retrying. The server's own ``Retry-After`` (seconds, capped at 60)
+    wins over our exponential guess, because it is the only party that knows its own limit."""
+    raw = (getattr(resp, "headers", None) or {}).get("Retry-After", "")
+    try:
+        return min(max(float(raw), 1.0), 60.0)
+    except (TypeError, ValueError):
+        return min(2 ** attempt, 20)
+
+
+class DomainLimiter:
+    """A process-wide floor on the gap between ANY two requests to one site.
+
+    Per-transport pacing (``HttpTransport._wait``) spaces one worker's own requests, so N workers
+    multiply the request rate by N. That is harmless across N unrelated sites and risky when the
+    workers all hit one platform: Ohio's 87 county sheriff sites are subdomains of one domain on
+    one load balancer, so they share one rate bucket however many workers ask. This limiter is
+    shared by every worker, so the AGGREGATE rate to a domain is bounded by ``min_gap`` and does not
+    depend on the worker count.
+
+    ``gaps`` maps a host suffix to the minimum seconds between requests, e.g.
+    ``{"sheriffsaleauction.ohio.gov": 1.0}``. A host matching no suffix is not limited.
+    """
+
+    def __init__(self, gaps=None, *, jitter: float = 0.25, clock=time.monotonic, sleep=time.sleep):
+        import threading
+
+        self.gaps = {k.lower(): float(v) for k, v in (gaps or {}).items() if v}
+        self.jitter = jitter
+        self._clock, self._sleep = clock, sleep
+        self._lock = threading.Lock()
+        self._next = {}            # suffix -> earliest time the next request may go
+
+    def _suffix(self, url: str):
+        host = (urlparse(url).hostname or "").lower()
+        for suffix in self.gaps:
+            if host == suffix or host.endswith("." + suffix):
+                return suffix
+        return None
+
+    def acquire(self, url: str) -> float:
+        """Block until a request to ``url`` may go. Returns the seconds waited."""
+        suffix = self._suffix(url)
+        if suffix is None:
+            return 0.0
+        gap = self.gaps[suffix] * (1 + random.uniform(0, self.jitter))
+        with self._lock:                       # reserve a slot, then sleep OUTSIDE the lock
+            now = self._clock()
+            slot = max(now, self._next.get(suffix, 0.0))
+            self._next[suffix] = slot + gap
+        wait = slot - now
+        if wait > 0:
+            self._sleep(wait)
+        return max(wait, 0.0)
+
+
 class HttpTransport:
     """A requests session with a browser UA, polite pacing and bounded retries.
 
@@ -66,8 +122,10 @@ class HttpTransport:
     name = "http"
 
     def __init__(self, *, proxy_url: str = "", timeout: int = 45,
-                 max_retries: int | None = None, pace: bool = True):
+                 max_retries: int | None = None, pace: bool = True, limiter=None):
         import requests
+
+        self.limiter = limiter       # shared DomainLimiter, or None for per-transport pacing only
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -102,6 +160,8 @@ class HttpTransport:
         last = ""
         for attempt in range(1, self.max_retries + 1):
             self._wait()
+            if self.limiter is not None:
+                self.limiter.acquire(url)      # every attempt counts, retries included
             try:
                 resp = self.session.request(
                     method, url, params=params, data=data, json=json_body,
@@ -122,7 +182,7 @@ class HttpTransport:
             if resp.status_code in _RETRY_STATUS and resp.status_code not in allow_status:
                 last = f"HTTP {resp.status_code}"
                 if attempt < self.max_retries:
-                    time.sleep(min(2 ** attempt, 20))
+                    time.sleep(_retry_delay(resp, attempt))
                     continue
                 if resp.status_code == 429:
                     raise SourceBlocked(f"{url} kept returning 429")

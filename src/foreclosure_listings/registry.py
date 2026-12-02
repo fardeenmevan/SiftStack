@@ -53,6 +53,16 @@ def load_state_pack(state: str) -> list:
     return list(specs)
 
 
+def rate_limits(state: str) -> dict:
+    """``{host suffix: minimum seconds between requests}`` a state pack asks for, or ``{}``.
+
+    Shared by every worker (``transports.DomainLimiter``), so the aggregate request rate to a
+    platform stays bounded however many sources are fetched at once.
+    """
+    mod = importlib.import_module(f"{_PACK_ROOT}.{(state or '').strip().lower()}")
+    return dict(getattr(mod, "RATE_LIMITS", {}) or {})
+
+
 def load_adapter(spec: SourceSpec):
     """Import the module implementing one source.
 

@@ -25,6 +25,7 @@ on exactly that reasoning.
 
 import argparse
 import dataclasses
+import threading
 import logging
 import os
 import sys
@@ -416,12 +417,45 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     return path
 
 
+class RefusalBreaker:
+    """Circuit breaker for a parallel fetch.
+
+    The first source the site refuses (403, 429, a challenge page: status "blocked") stops every
+    source that has not STARTED yet. Retrying dozens more counties against a platform that just
+    said no only lengthens the block, and a blocked IP is the one failure no retry fixes. Sources
+    already running finish on their own; the skipped ones are reported as blocked (exit 3), never
+    reach the ledger, and are offered again on the next run.
+    """
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    @property
+    def tripped(self) -> bool:
+        return self._event.is_set()
+
+    def skipped(self, spec):
+        """The ``(result, outcome, integrity)`` triple for a source that must not start, or None."""
+        if not self.tripped:
+            return None
+        return SourceResult(
+            key=spec.key, name=spec.name, status="blocked",
+            detail="not attempted: another source was refused by the site, so the run stopped "
+                   "sending requests (circuit breaker)"), None, []
+
+    def record(self, key: str, result) -> None:
+        if result.status == "blocked":
+            if not self.tripped:
+                logger.error("%s was refused by the site; no further sources will be started", key)
+            self._event.set()
+
+
 # ── the run ────────────────────────────────────────────────────────────
 
 
 # Per-state default for --workers. Only states whose parallel fetch has been measured
 # against a serial run (same rows, no throttling) get more than one.
-DEFAULT_WORKERS = {"FL": 4}
+DEFAULT_WORKERS = {"FL": 4, "OH": 4}
 
 
 def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
@@ -457,10 +491,13 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         proxy_url = resolve_proxy_url(f"{state.lower()}{run_date.replace('-', '')}") or ""
         logger.info("egress: %s", describe())
 
+    # One limiter for the whole run, shared by every worker's transport: it bounds the AGGREGATE
+    # request rate to any platform the state pack names, whatever the worker count is.
+    limiter = transports.DomainLimiter(registry.rate_limits(state))
     ctx = FetchContext(
         state=state.upper(), run_date=run_date, window_start=window_start,
         snapshot_dir=writers.SNAPSHOT_ROOT,
-        http=transports.HttpTransport(proxy_url=proxy_url),
+        http=transports.HttpTransport(proxy_url=proxy_url, limiter=limiter),
         scrapfly=None, playwright=None, max_pages=max_pages, logger=logger,
     )
     if config.SCRAPFLY_KEY:
@@ -492,11 +529,18 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
     if workers > 1:
         pool_specs = [sp for sp in specs if sp.enabled and sp.transport != "playwright"]
 
+        breaker = RefusalBreaker()
+
         def _worker(sp):
+            skipped = breaker.skipped(sp)
+            if skipped is not None:
+                return sp.key, skipped
             sctx = dataclasses.replace(
-                ctx, http=transports.HttpTransport(proxy_url=proxy_url))
+                ctx, http=transports.HttpTransport(proxy_url=proxy_url, limiter=limiter))
             logger.info("-> %s", sp.name)
-            return sp.key, _run_source(sp, sctx, out_dir, replay=replay, dry_run=dry_run)
+            res = _run_source(sp, sctx, out_dir, replay=replay, dry_run=dry_run)
+            breaker.record(sp.key, res[0])
+            return sp.key, res
 
         logger.info("fetching %d source(s), %d at a time", len(pool_specs), workers)
         with ThreadPoolExecutor(workers) as pool:

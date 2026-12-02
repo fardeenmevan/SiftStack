@@ -121,6 +121,13 @@ REALAUCTION = {
     "wyandot": {"county": "Wyandot", "host": "wyandot.sheriffsaleauction.ohio.gov"},
 }
 
+# Every county site is a subdomain of ONE domain on one load balancer, so they share a rate bucket.
+# This floor applies to the AGGREGATE of all workers (transports.DomainLimiter). Measured
+# 2026-12-02: serial = 363 requests in 25 min (0.24 req/s); 4 workers with only per-worker pacing
+# ran the same work in about 5 min (about 1.2 req/s) with no 403/429. One request per second
+# across the whole domain keeps parallel runs at or below that, whatever --workers says.
+RATE_LIMITS = {"sheriffsaleauction.ohio.gov": 1.0}
+
 # Counties busy enough that an empty calendar is a failure, not a quiet month. Every other
 # county can honestly have nothing scheduled; the adapter still proves the calendar page was
 # read by counting its day cells, so a broken page fails either way.
