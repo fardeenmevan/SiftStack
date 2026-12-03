@@ -1,4 +1,4 @@
-"""Houses the Auction-Pipeline (auction.com + Xome) has already delivered.
+"""Houses the Auction-Pipeline (auction.com + Xome + ROUP) has already delivered.
 
 Fardeen runs a second system, ``C:\\Work\\Auction-Pipeline``, that scrapes
 auction.com and Xome into its own skip-trace file. Many of the houses this
@@ -7,7 +7,8 @@ measured 2026-11-06, 1,224 of 3,026 AL/TN/MA ledger properties also sat in one
 of those scrapers with the SAME sale date, and in 747 of them the other system
 had it first. Every one of those was a second paid skip trace on one owner.
 
-This module reads both scrapers' dedupe databases READ-ONLY and answers one
+ROUP (roup.com, the county-sheriff auction platform, Illinois above all) was added 2026-12-04 and
+is read the same way from ``C:\Work\roup_daily_scraper``. This module reads the scrapers' dedupe databases READ-ONLY and answers one
 question: has this house, with this sale date, already gone out through the
 other system? The connection is one-way on purpose (Fardeen, 2026-11-06): the
 Auction-Pipeline is untouched and does not learn what this pipeline shipped.
@@ -166,11 +167,47 @@ def _load_xome(seen: ExternalSeen, state: str, path: Path) -> None:
     seen.loaded["xome"] = n
 
 
-def load(state: str, *, auction_com_db: Path = None, xome_db: Path = None) -> ExternalSeen:
+def _load_roup(seen: ExternalSeen, state: str, path: Path) -> None:
+    """ROUP's ``seen`` table: one row per listing + auction date, the row as JSON.
+
+    Same column names as Xome's rows ("Property Address", "Property Zip", "Property County",
+    "Auction Date" as MM-DD-YYYY), so the matching rules are the same. An EMPTY table is reported
+    as a problem, not read as "nothing to remove": the tracker has not run yet, and every
+    duplicate it would have caught is still being shipped.
+    """
+    con = _connect(path)
+    try:
+        total = con.execute("SELECT count(*) FROM seen").fetchone()[0]
+        rows = con.execute("SELECT row_json, first_seen, auction_date FROM seen").fetchall()
+    finally:
+        con.close()
+    n = 0
+    for raw, first, sale in rows:
+        try:
+            r = json.loads(raw)
+        except ValueError:
+            continue
+        if (r.get("Property State") or "").upper() != state.upper():
+            continue
+        hit = Hit("roup", (first or "")[:10], r.get("Property URL") or "")
+        seen._add(hit, _street_key(r.get("Property Address") or ""),
+                  r.get("Property Zip") or "", r.get("Property State"),
+                  r.get("Property County"), _mdy(sale or r.get("Auction Date")))
+        n += 1
+    seen.loaded["roup"] = n
+    if total == 0:
+        seen.problems.append(
+            f"roup database at {path} has no rows yet (the tracker has not run); "
+            "its duplicates are NOT being removed")
+
+
+def load(state: str, *, auction_com_db: Path = None, xome_db: Path = None,
+         roup_db: Path = None) -> ExternalSeen:
     seen = ExternalSeen()
     for name, loader, path in (
         ("auction.com", _load_auction_com, Path(auction_com_db or AUCTION_COM_DB)),
         ("xome", _load_xome, Path(xome_db or XOME_DB)),
+        ("roup", _load_roup, Path(roup_db or ROUP_DB)),
     ):
         if not path.exists():
             msg = f"{name} database not found at {path}; its duplicates are NOT being removed"

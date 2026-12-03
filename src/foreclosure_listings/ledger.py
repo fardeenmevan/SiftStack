@@ -52,7 +52,7 @@ KNOWN = "known"
 RESCHEDULED = "rescheduled"
 REOPENED = "reopened"
 SECOND_EVENT = "second_event"
-# Already delivered by the Auction-Pipeline (auction.com / Xome) with the
+# Already delivered by the Auction-Pipeline (auction.com / Xome / ROUP) with the
 # same sale date. See external_seen.py.
 EXTERNAL = "external"
 
@@ -73,7 +73,7 @@ class LedgerStats:
     rescheduled: int = 0
     reopened: int = 0
     second_events: int = 0
-    external: int = 0         # already sent by auction.com / Xome
+    external: int = 0         # already sent by auction.com / Xome / ROUP
     flagged: int = 0          # shipped, but the address needs a human look
     entries: int = 0
     suppressed: list = field(default_factory=list)

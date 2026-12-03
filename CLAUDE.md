@@ -1859,6 +1859,17 @@ the scraper returned it, not that the pipeline shipped it. A missing DB never
 fails the run; the summary prints `! ... duplicates are NOT being removed`.
 Tests: `tests/test_foreclosure_listings_external.py` (10, temp DBs only).
 
+**ROUP added 2026-12-04.** The Auction-Pipeline's ROUP tracker (`C:\Workoup_daily_scraperoup_tracker.db`,
+override `ROUP_TRACKER_DB`) is the third database read by `external_seen` (`_load_roup`: same `seen` table
+shape as Xome's, `row_json` with "Property Address / Zip / State / County" and "Auction Date" as MM-DD-YYYY;
+same street + ZIP (or county) + exact sale date + exact unit rules, verdict `external`, hit source `roup`).
+Aimed mainly at Illinois, where many county sheriffs sell through ROUP. **The DB was EMPTY when this was
+wired (the tracker had not run), so nothing is suppressed yet**; an empty table is reported in the run
+summary as "roup database ... has no rows yet ... NOT being removed" rather than read as a clean zero.
+This pipeline itself still does not scrape ROUP (its Terms forbid automated access); it only reads the
+other project's dedupe table. Tests mount a throwaway ROUP path so the live DB never leaks into them.
+
+
 ## Foreclosure Listings: Florida, county by county (2026-11-28)
 
 Fourth state pack, `states/fl/`, built one county at a time on the shared

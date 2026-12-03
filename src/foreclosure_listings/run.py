@@ -359,7 +359,7 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
             unverified[id(listing)] = reason
 
     book = ledger_mod.Ledger(ledger_mod.default_path())
-    # What auction.com / Xome already delivered through the Auction-Pipeline.
+    # What auction.com / Xome / ROUP already delivered through the Auction-Pipeline.
     external = external_seen.load(state)
     to_ship, lstats, verdicts = ledger_mod.apply(
         book, merged, today=today, run_date=run_date,

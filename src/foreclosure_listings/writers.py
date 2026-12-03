@@ -247,7 +247,7 @@ def summary_text(run, *, lead_days: int, window_start) -> str:
         )
         loaded = d.get("external_loaded") or {}
         lines.append(
-            f"  {d.get('external', 0)} already sent by auction.com/Xome "
+            f"  {d.get('external', 0)} already sent by auction.com/Xome/ROUP "
             f"(checked against "
             + (", ".join(f"{k} {v}" for k, v in loaded.items()) or "nothing")
             + " rows)")
