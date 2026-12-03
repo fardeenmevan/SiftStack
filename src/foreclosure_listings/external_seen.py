@@ -8,7 +8,7 @@ of those scrapers with the SAME sale date, and in 747 of them the other system
 had it first. Every one of those was a second paid skip trace on one owner.
 
 ROUP (roup.com, the county-sheriff auction platform, Illinois above all) was added 2026-12-04 and
-is read the same way from ``C:\Work\roup_daily_scraper``. This module reads the scrapers' dedupe databases READ-ONLY and answers one
+is read the same way from ``C:/Work/roup_daily_scraper``. This module reads the scrapers' dedupe databases READ-ONLY and answers one
 question: has this house, with this sale date, already gone out through the
 other system? The connection is one-way on purpose (Fardeen, 2026-11-06): the
 Auction-Pipeline is untouched and does not learn what this pipeline shipped.
@@ -52,6 +52,9 @@ AUCTION_COM_DB = Path(os.getenv(
 XOME_DB = Path(os.getenv(
     "XOME_TRACKER_DB",
     r"C:\Work\Xome-com-Daily-Scrapper\xome_tracker.db"))
+ROUP_DB = Path(os.getenv(
+    "ROUP_TRACKER_DB",
+    r"C:\Work\roup_daily_scraper\roup_tracker.db"))
 
 _ZIP_RE = re.compile(r"\b(\d{5})(?:-\d{4})?\s*$")
 

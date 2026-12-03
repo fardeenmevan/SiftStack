@@ -18,6 +18,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from foreclosure_listings import external_seen, ledger as ledger_mod  # noqa: E402
 
+# The module must define its own default: assigning ROUP_DB below would otherwise hide a missing one
+# (that is exactly how a NameError reached a live run on 2026-12-04).
+assert str(external_seen.ROUP_DB).endswith("roup_tracker.db"), external_seen.ROUP_DB
 # Never read the live ROUP tracker from a test (it fills up and would suppress fixtures).
 external_seen.ROUP_DB = Path(tempfile.mkdtemp()) / "no_roup.db"
 from foreclosure_listings.models import Listing  # noqa: E402
