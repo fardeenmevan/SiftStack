@@ -1859,7 +1859,9 @@ the scraper returned it, not that the pipeline shipped it. A missing DB never
 fails the run; the summary prints `! ... duplicates are NOT being removed`.
 Tests: `tests/test_foreclosure_listings_external.py` (10, temp DBs only).
 
-**ROUP added 2026-12-04.** The Auction-Pipeline's ROUP tracker (`C:\Workoup_daily_scraperoup_tracker.db`,
+**ROUP added 2026-12-04.** The Auction-Pipeline's ROUP tracker (`C:\Work
+oup_daily_scraper
+oup_tracker.db`,
 override `ROUP_TRACKER_DB`) is the third database read by `external_seen` (`_load_roup`: same `seen` table
 shape as Xome's, `row_json` with "Property Address / Zip / State / County" and "Auction Date" as MM-DD-YYYY;
 same street + ZIP (or county) + exact sale date + exact unit rules, verdict `external`, hit source `roup`).
@@ -2137,6 +2139,12 @@ Seventh state pack, `states/il/`, from Fardeen's `Illinois Counties.csv` (106 ro
 - **Foreclosure Hotline IL has no "All" county option**, so all 102 counties are posted one at a time from one page state (about 5 minutes, the slow source).
 - **McHenry's row layout is unverified** (the list was empty): a non-empty list will reject rows until the regex is checked against real ones.
 - **`SIFTMAP_ADDRESS = True` for IL (2026-12-03, Fardeen)**: every addressed listing is matched by address in SiftMap, filling ZIP, postal city, unit and APN (Kane, Adams, Will, Carroll publish no ZIP). Measured on 30 Kane/Adams/DuPage rows: 27 matched, 3 unmatched, 0 errors, about 3.8 s per uncached listing, so the first full run (~1,400 rows) exceeds the 25-minute budget (`SIFTMAP_BUDGET_MINUTES`); the rest are looked up on the next run (hits cached for good, misses for a day). Dry runs skip this stage.
+
+## Foreclosure Listings: second SiftMap pass (`siftmap_rematch.py`, 2026-12-04)
+
+After a state run, `src/foreclosure_listings/siftmap_rematch.py <state skiptrace csv>` takes the rows with no APN (the pipeline's address stage missed them), repairs source junk for MATCHING ONLY (a city glued into the street, "IL 60639." in the city field, "St" / "Charles" split across fields, an abbreviated city tail such as "ROUND Lk" + "BEACH"), and re-runs the hand-tested matcher from `sift_address_check`. Matched rows ship SiftMap's own street, city, ZIP and APN; unmatched rows keep the source's text, move to the top and carry `REVIEW ADDRESS (... closest: <SiftMap address>)`. `--write --all-states <file> --need-review <file>` keeps the combined files consistent (clean rows in all-states, flagged rows in the review file with the reason in its own column). Report-only without `--write`.
+
+Illinois 2026-12-03: 116 rows had no APN; 29 matched, 87 stay flagged (913 of 1,000 now carry an APN). Rules that kept it honest: the matcher's county must equal the Notes county; a source ZIP that SiftMap contradicts WITH a different city is rejected ("Johnston City 62951" vs "Carterville 62918"); a house-number range ("405-411") only matches its first number; units compare exactly. **About 40 of the misses are buildings SiftMap lists only per unit ("# 1", "Apt 2")**: the notice names no unit, and picking one would attach the wrong parcel, so they stay in review with the closest unit shown. Tests: `tests/test_foreclosure_listings_rematch.py`.
 
 ## Auction List -> SiftMap Import (daily, manual upload)
 
