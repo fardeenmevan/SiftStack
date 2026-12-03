@@ -414,3 +414,41 @@ class LogsLegalSalesReport(LogsLegal):
 
     def _clean_address(self, address: str) -> str:
         return _PAREN_RE.sub("", _AKA_RE.sub("", address))
+
+
+# ── the Illinois report ────────────────────────────────────────────────
+
+ILLINOIS_COLUMNS = [
+    "COUNTY_NAME", "SALE_DATE", "SALE_TIME", "CASE_COURT_NUMBER", "FULL_ADDRESS",
+    "OPT_FIELD_10", "STATUS_NAME", "CASE_TYPE_NAME",
+]
+
+
+class LogsLegalUpcomingIL(LogsLegal):
+    """The Illinois report (entity ``web Upcoming Sales Report ILD``), measured 2026-12-03.
+
+    A third column set. It has no ``SALES_DATE``, ``BID_AMNT``, ``SALE_RESULTS`` or
+    ``ORIGINAL_SALE_DATE`` (each probed and refused with CouldNotResolveSemanticQueryDefinition),
+    so ``SALE_DATE`` is the only date and is the typed epoch value rather than prose: there is no
+    postponement text to parse. ``OPT_FIELD_10`` is where the sale is held ("auction.com",
+    "The Judicial Sales Corporation, ...", a courthouse). The case identifier is
+    ``CASE_COURT_NUMBER``. The address spells the state out ("Belvidere, Illinois 61008").
+    All 40 rows on 2026-12-03 were ACTIVE; a status that says cancelled, or a terminal hold, is
+    filtered, and any other non-ACTIVE status ships with a warning like the other reports.
+    """
+
+    columns = ILLINOIS_COLUMNS
+    dead_statuses = frozenset({"CANCELLED", "CANCELED", "ON TERMINAL HOLD"})
+
+    def _read(self, row: dict) -> dict:
+        return {
+            "typed": powerbi.epoch_ms_to_date(row.get("SALE_DATE")),
+            "sale_text": "",
+            "address": row.get("FULL_ADDRESS") or "",
+            "results": "",
+            "status": row.get("STATUS_NAME") or "",
+            "county": row.get("COUNTY_NAME") or "",
+            "case": row.get("CASE_COURT_NUMBER") or "",
+            "bid": "",
+            "time": row.get("SALE_TIME"),
+        }

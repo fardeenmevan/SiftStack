@@ -739,7 +739,9 @@ def refresh_powerbi(state: str, sources: str = "") -> int:
     run_date = config.run_date()
     done = 0
     for spec in specs:
-        if not spec.enabled:
+        # A source that is off until its key exists (Illinois LOGS) must still be refreshable,
+        # so an explicit --sources list overrides the enabled flag. With no list, off stays off.
+        if not spec.enabled and not sources:
             continue
         mod = registry.load_adapter(spec)
         refresh = getattr(mod, "refresh_embed", None)

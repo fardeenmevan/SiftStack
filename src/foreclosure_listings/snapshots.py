@@ -31,7 +31,7 @@ from foreclosure_listings.models import RawDoc
 
 logger = logging.getLogger(__name__)
 
-_EXT = {"html": "html", "json": "json", "text": "txt"}
+_EXT = {"html": "html", "json": "json", "text": "txt", "pdf": "pdf"}
 
 # Headers that may never reach disk. Snapshots sit in a working copy of a
 # PUBLIC repo; a leaked API key is unrecoverable once pushed.
