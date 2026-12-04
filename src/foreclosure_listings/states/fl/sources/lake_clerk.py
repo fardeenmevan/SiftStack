@@ -814,16 +814,51 @@ def seed_covered(argv_date=None) -> int:
     return 0
 
 
+def mark_shipped() -> int:
+    """Record every live sale on the calendar as already shipped (Fardeen did them by hand).
+
+    Seeds the covered list, resolves each live case (remembered in the case cache) and writes every
+    ADDRESSED house into the property ledger as shipped, so another source or a rescheduled copy of the
+    same house is not shipped again. Cases with no address stay covered by case number and date only.
+    """
+    from foreclosure_listings import ledger as ledger_mod
+    from foreclosure_listings.models import ParseContext
+
+    seed_covered()
+    today = date.today()
+    ctx = _context(today)
+    docs = fetch(ctx, remember=True, include_covered=True)
+    res = parse(docs, ParseContext(state="FL", run_date=ctx.run_date, window_start=today))
+    led = ledger_mod.Ledger(ledger_mod.default_path())
+    new = known = 0
+    for l in res.listings:
+        verdict = led.classify(l, today=today)
+        if verdict.kind == ledger_mod.NEW:
+            led.record(l, verdict, run_date=ctx.run_date)
+            new += 1
+        else:
+            known += 1
+    led.save(ctx.run_date)
+    print(f"{res.rows_seen} calendar rows; {len(res.listings)} addressed houses -> {new} recorded in the ledger "
+          f"as shipped, {known} already in it; {len(res.filtered)} rows have no address or are cancelled "
+          f"(still covered by case number and date)")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Lake County foreclosure sale cases (and addresses when found)")
     ap.add_argument("--seed-covered", action="store_true",
                     help="mark every sale now on the calendar as handled by hand")
+    ap.add_argument("--mark-shipped", action="store_true",
+                    help="seed the covered list AND record every addressed live sale in the ledger as shipped")
     ap.add_argument("--cases", default="", help="comma-separated case numbers to test (default: all live)")
     ap.add_argument("--include-covered", action="store_true", help="look up covered cases too (testing)")
     ap.add_argument("--out", default="", help="CSV path (default: output/lake_clerk_cases_<date>.csv)")
     args = ap.parse_args(argv)
     if args.seed_covered:
         return seed_covered()
+    if args.mark_shipped:
+        return mark_shipped()
 
     import config
     from foreclosure_listings.models import ParseContext
