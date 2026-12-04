@@ -591,13 +591,13 @@ def test_every_registered_florida_county_has_an_adapter_hosts_and_a_real_county_
     from foreclosure_listings.states.fl.counties import INDEX
 
     specs = registry.load_state_pack("FL")
-    assert [s.key for s in specs] == list(REALAUCTION) + ["citrus_bid4assets", "collier", "okaloosa", "sumter", "sumter_tax_deeds"]
-    assert len(specs) == len(REALAUCTION) + 5 == 51
-    for spec in specs[:-5]:
+    assert [s.key for s in specs] == list(REALAUCTION) + ["citrus_bid4assets", "collier", "lake_clerk", "okaloosa", "sumter", "sumter_tax_deeds"]
+    assert len(specs) == len(REALAUCTION) + 6 == 52
+    for spec in specs[:-6]:
         impl = registry.load_adapter(spec)._IMPL
         assert INDEX.canonical(REALAUCTION[spec.key]["county"]), spec.key
         assert impl.hosts and all(h.endswith((".realforeclose.com", ".realtaxdeed.com")) for h in impl.hosts)
-    by = {s.key: registry.load_adapter(s)._IMPL for s in specs[:-5]}
+    by = {s.key: registry.load_adapter(s)._IMPL for s in specs[:-6]}
     assert callable(registry.load_adapter(specs[-1]).fetch)
     # Miami-Dade alone mirrors; everywhere else every distinct host is fetched in full
     assert by["miami_dade"].cross_host == "miami-dade.realtaxdeed.com" and len(by["miami_dade"].hosts) == 1

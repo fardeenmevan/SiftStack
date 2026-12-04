@@ -1940,6 +1940,28 @@ shipped 0. `run.py --state FL`, runbook section "Florida, county by county".
   blocked, not the request rate** (a new IP worked immediately with the same 4 workers and no cap), so a wall of
   403s from every host at the same second is an egress problem: change the IP, do not add pacing.
 
+**Lake County (52nd FL source `lake_clerk`, 2026-12-04, Fardeen).** Lake's clerk calendar
+(`foreclosurecalendar.lakecountyclerkfl.gov`, embedded in the lakecountyclerkfl.gov page) lists case
+number, plaintiff and a cut-short defendant text, **no address, and the date has no year** ("Tue, 12/8",
+year = the one whose weekday matches, within -45..+400 days). 90 rows = 86 cases, 10 cancelled, 4 cases
+listed twice. Parties come from the clerk's ShowCase court records (same product as Collier) but the
+anonymous user is lower-case `public` (`Public` fails, and failures count "1/3"); `sci/case/search?CaseNumber=`
+returns one row per plaintiff with different `sid`s, so rows are grouped by `caseID`. **The Property Appraiser
+site (lakecopropappr.com) is Cloudflare-challenged, even `robots.txt`, and is not worked around**; owners and
+site addresses come from the **Florida DOR NAL tax roll** (`Lake 45 Final NAL 2026.zip`, 18 MB, found through the
+data portal's SharePoint file API, cached 30 days under `_state/lake_clerk`). Matching is Collier's discipline
+(surname + first name on `OWN_NAME`, AKA stripped, lenders/associations/unknowns never owners, land dropped,
+ties filtered as ambiguous) plus middle-initial/suffix agreement and the case's homestead type as ranking only
+(the middle initial alone resolved "James Carl Gregory" -> 41000 Posey Dr, which auction.com confirmed).
+A case type with no foreclosure/real property/mortgage/lien in it is refused (one calendar row was a negligence
+suit); HOA liens are filed as "Other Real Property Actions" and must pass. **Verified live (read-only, nothing
+written): 66 of 80 live cases addressed, 18 match auction.com/Xome on address AND sale date, 0 contradicted.**
+**Sales already handled by hand are skipped:** `--seed-covered` wrote `_state/lake_clerk/covered_cases.json`
+(`{case: [sale dates]}`, 90 pairs on 2026-12-04); a covered (case, date) is filtered, a new date for the same case
+ships. The first real run therefore ships only cases that appear on the calendar after 2026-12-04. Test CLI:
+`python src/foreclosure_listings/states/fl/sources/lake_clerk.py --cases A,B --include-covered` (never writes the
+case cache). Tests: `tests/test_foreclosure_listings_lake_clerk.py` (29, offline).
+
 ## Foreclosure Listings: Ohio, 88 counties (2026-12-02)
 
 Fifth state pack, `states/oh/`: **87 counties on `<county>.sheriffsaleauction.ohio.gov` plus Stark

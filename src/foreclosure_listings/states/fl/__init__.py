@@ -241,6 +241,28 @@ SOURCES = [_spec(k, c) for k, c in REALAUCTION.items()] + [
               "or match more than one, is filtered with the reason, never guessed.",
     ),
     SourceSpec(
+        key="lake_clerk",
+        name="Lake County Clerk foreclosure sales (Foreclosure Sales Calendar) + DOR tax roll owners",
+        state=STATE,
+        common_url="https://www.lakecountyclerkfl.gov/departments/courts-management/civil/real-property-mortgage-foreclosure/foreclosure-sales-calendar/",
+        transport="http",
+        # Like Collier, the address is INFERRED (defendants -> owner roll), not published.
+        trust=70,
+        expected_min_rows=0,
+        expected_max_rows=500,
+        may_be_empty=True,
+        notes="Verified 2026-12-04. The clerk's page embeds foreclosurecalendar.lakecountyclerkfl.gov: "
+              "90 rows, 86 cases, 10 cancelled, 'Tue, 12/8' with no year (year = the one whose weekday "
+              "matches). Parties come from the clerk's ShowCase court records (anonymous user "
+              "'public', lower case), case/search?CaseNumber= then case/{sid}/parties. No address "
+              "anywhere on the clerk side. The Property Appraiser's site is behind a Cloudflare "
+              "challenge (403 even for robots.txt) and is NOT worked around; owners and site "
+              "addresses come from the Florida DOR NAL tax roll for Lake (county 45, ~216k parcels), "
+              "downloaded at most once per 30 days. Sales already handled by hand on 2026-12-04 are "
+              "seeded in _state/lake_clerk/covered_cases.json and not shipped again; a postponed "
+              "date ships as new. Ambiguous or unmatched cases are filtered with the reason.",
+    ),
+    SourceSpec(
         key="okaloosa",
         name="Okaloosa County Clerk foreclosures (Bid4Assets)",
         state=STATE,
