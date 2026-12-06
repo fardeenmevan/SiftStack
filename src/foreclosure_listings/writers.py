@@ -42,6 +42,7 @@ STATE_NAMES = {
     "AL": "Alabama", "GA": "Georgia", "MA": "Massachusetts", "NY": "New York", "OH": "Ohio", "MS": "Mississippi", "TN": "Tennessee",
     "TX": "Texas", "IL": "Illinois", "FL": "Florida", "LA": "Louisiana",
     "SC": "South Carolina", "NC": "North Carolina", "AR": "Arkansas",
+    "CT": "Connecticut", "PA": "Pennsylvania",
 }
 
 SOURCE_COLUMNS = [

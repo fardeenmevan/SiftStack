@@ -479,7 +479,7 @@ class RefusalBreaker:
 
 # Per-state default for --workers. Only states whose parallel fetch has been measured
 # against a serial run (same rows, no throttling) get more than one.
-DEFAULT_WORKERS = {"FL": 4, "OH": 4}
+DEFAULT_WORKERS = {"FL": 4, "OH": 4, "PA": 4}   # PA: the shared Bid4Assets domain stays capped by RATE_LIMITS, the rest are separate hosts
 
 
 def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,

@@ -158,6 +158,10 @@ def lookup_live(listing, sa=None):
     if sa is None:
         import sift_address_check as sa
     state, county = (listing.state or "").upper(), listing.county or ""
+    if (listing.raw or {}).get("county_is_town"):
+        # Connecticut: the county slot holds the property's TOWN (Fardeen's instruction), which is never a
+        # county, so county agreement cannot be required. ZIP or city agreement still is (sift_address_check).
+        county = ""
     with _fail_lock:
         before = _failures
     found, route = None, ""
