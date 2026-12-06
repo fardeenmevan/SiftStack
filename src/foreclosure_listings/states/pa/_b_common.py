@@ -96,7 +96,9 @@ _ZIP_RE = re.compile(r"[\s,]*(?:\b(?:PA|PENNSYLVANIA)\b\.?[\s,]*)?(\d{5})(?:-\d{
 _STATE_TAIL_RE = re.compile(r"[\s,]+(?:PA|PENNSYLVANIA)\.?\s*$", re.I)
 _SUFFIXES = frozenset(k.upper() for k in normalize._SUFFIX) | frozenset(normalize._SUFFIX.values())
 _DIRS = frozenset({"N", "S", "E", "W", "NE", "NW", "SE", "SW"})
-_UNIT_RE = re.compile(r"\s((?:APT|UNIT|STE|SUITE|BLDG)\.?\s*#?\s*[A-Za-z0-9-]+|#\s*[A-Za-z0-9-]+)(?=\s)", re.I)
+# The keyword must END at a word edge ("STE" inside "STEEPLEWOOD" is not a suite): it is followed by a
+# dot, whitespace, "#" or a digit.
+_UNIT_RE = re.compile(r"\s((?:APT|UNIT|STE|SUITE|BLDG)(?:\.\s*|\s+|(?=[#\d]))#?\s*[A-Za-z0-9-]+|#\s*[A-Za-z0-9-]+)(?=\s)", re.I)
 _AKA_RE = re.compile(r"\bA\.?\s?K\.?\s?A\.?\b", re.I)
 
 # Postal cities seen on the group-B lists. Only an aid: the suffix rule is the fallback and the

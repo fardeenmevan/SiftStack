@@ -312,5 +312,15 @@ class PackTests(unittest.TestCase):
                 self.assertTrue(s.blocked_reason, s.key)
 
 
+
+class SplitStreetUnitKeywordTests(unittest.TestCase):
+    def test_ste_inside_a_street_name_is_not_a_suite(self):
+        from foreclosure_listings.states.pa import _b_common
+        # Chester 2026-12-06: "STE" + "EPLEWOOD" turned 106 STEEPLEWOOD DRIVE into "106 DRIVE # EPLEWOOD".
+        self.assertEqual(_b_common.split_street_city("106 STEEPLEWOOD DRIVE EXTON, PA 19341")[:3],
+                         ("106 STEEPLEWOOD DRIVE", "EXTON", "19341"))
+        self.assertEqual(_b_common.split_street_city("5 OAK ST STE 200 YORK, PA 17401")[0], "5 OAK ST STE 200")
+        self.assertEqual(_b_common.split_street_city("3 UNITY RD YORK, PA 17401")[0], "3 UNITY RD")
+
 if __name__ == "__main__":
     unittest.main()
