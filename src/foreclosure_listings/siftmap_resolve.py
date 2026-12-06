@@ -154,6 +154,9 @@ def state_variants(state: str, county: str, apn: str) -> list:
     if code == "FL":
         from foreclosure_listings.states.fl import apn_formats
         return apn_formats.variants(county, apn)
+    if code == "PA":
+        from foreclosure_listings.states.pa import apn_formats
+        return apn_formats.variants(county, apn)
     return []
 
 

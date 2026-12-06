@@ -219,6 +219,13 @@ def test_canonicalize_keeps_the_house_number_when_siftmap_holds_the_parcel_under
     assert (out.city, out.zip) == ("OIL CITY", "16301")      # the county's whole address ships
 
 
+def test_philadelphia_opa_numbers_are_searched_in_siftmaps_dashed_shape():
+    # Fardeen 2026-12-06: 882923790 is stored as 88-2923790; SiftMap's APN search finds only that form.
+    assert sm.state_variants("PA", "Philadelphia", "882923790") == ["88-2923790"]
+    assert sm.state_variants("PA", "Philadelphia County", "882923790") == []   # county key is exact
+    assert sm.state_variants("PA", "Bucks", "882923790") == []
+
+
 def test_the_live_lookup_distinguishes_no_record_from_no_answer():
     """lookup_live raises on a non-200 and returns None only on a genuine miss."""
     import sift_address_check as sa
