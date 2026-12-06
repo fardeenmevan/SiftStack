@@ -104,6 +104,9 @@ def core(street):
     t = toks(UNIT.sub("", street.upper()))[1:]
     t = [{"RT": "ROUTE", "RTE": "ROUTE"}.get(w, w) for w in t if w not in DIR and w not in FULLDIR]
     if len(t) > 1 and t[0] == "STATE" and t[1] in ("HWY", "HIGHWAY"): t = t[1:]
+    # PA state routes: "PA-309", "State Route 309", "SR 309 Hwy" and "Route 309" are one road (2026-12-06).
+    if len(t) > 1 and t[0] == "STATE" and t[1] == "ROUTE": t = t[1:]
+    if len(t) > 1 and t[0] in ("PA", "SR") and t[1].isdigit(): t = ["ROUTE"] + t[1:]
     while len(t) > 1 and t[-1] in SUFFIXES: t = t[:-1]
     return canon("0 " + " ".join(t)) if t else ""
 
@@ -122,10 +125,52 @@ def notes_county(n):
     m = re.match(r"^(.*?) County, ([A-Z]{2}) ", n or "")
     return (m.group(1), m.group(2)) if m else ("", "")
 
+
+# ---------------------------------------------------------------- source cleanup helpers (safe, deterministic)
+_ALIAS_TAIL = re.compile(r"(?i)\s+(?:a/?k/?a|f/?k/?a)\b.*$")
+
+def _within_one(a, b):
+    """True when a and b differ by one substituted, inserted or deleted letter."""
+    if a == b: return True
+    if abs(len(a) - len(b)) > 1: return False
+    if len(a) == len(b):
+        d = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        return len(d) == 1 or (len(d) == 2 and d[1] == d[0] + 1 and a[d[0]] == b[d[1]] and a[d[1]] == b[d[0]])
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+def _typo_fix(s):
+    """Repair a one-letter typo in a DIRECTIONAL after the house number ('1618 NIRTH 30th St') or in the
+    final SUFFIX word ('2124 E 42nd STREEET', '504 PEACOCK STRETE'). Never touches a word that is already a
+    valid suffix/direction, never the street name itself, and needs 5+ letters so short names stay put."""
+    t = s.split()
+    if len(t) >= 3 and re.match(r"^\d", t[0]):
+        w = t[1].upper()
+        if len(w) == 5 and w not in FULLDIR and w not in DIR:
+            for full in ("NORTH", "SOUTH"):
+                if sum(x != y for x, y in zip(w, full)) == 1:
+                    t[1] = full if t[1].isupper() else full.title(); break
+        w = t[-1].upper().strip(".")
+        if len(w) >= 5 and not w.endswith("S") and w not in SUFFIXES and w not in SUF:
+            for full in ("STREET", "AVENUE", "ROAD", "DRIVE", "COURT", "LANE", "CIRCLE", "BOULEVARD"):
+                if _within_one(w, full):
+                    t[-1] = full if t[-1].isupper() else full.title(); break
+    return " ".join(t)
+
+def alias_variants(street):
+    """The street as written, then each 'a/k/a' / 'f/k/a' alias that carries its own house number."""
+    out = [street]
+    for m in re.finditer(r"(?i)\b(?:a/?k/?a|f/?k/?a)\s+(\d.*?)(?=\s+(?:a/?k/?a|f/?k/?a)\b|$)", street or ""):
+        out.append(m.group(1).strip())
+    return out
+
 # ---------------------------------------------------------------- source cleanup
 def clean_src(street, z):
     """Fix source-side junk. Returns (street_without_unit, unit, zip5_or_empty, house_numbers)."""
     s = re.sub(r"\s+", " ", (street or "").strip())
+    s = _ALIAS_TAIL.sub("", s)                                                       # '... A/K/A 81 PHEASANT RUN'
+    s = re.sub(r"(?i)\s+(?:and|&)\s*$", "", s)                                       # '21 E BUTLER DR AND'
+    s = _typo_fix(s)
     s = re.sub(r"(?i)([a-z])(apt|unit|ste)\b\s*", r"\1 \2 ", s)                      # 'Loopapt 109'
     s = re.sub(r"(?i)\b(North|South|East|West)\s+(N|S|E|W)\b$", lambda m: FULLDIR[m.group(1).upper()] + m.group(2).upper(), s)
     s = re.sub(r"(?i)\b(North|South|East|West)\s+(North|South|East|West)\b$", lambda m: FULLDIR[m.group(1).upper()] + FULLDIR[m.group(2).upper()], s)
@@ -141,7 +186,8 @@ def clean_src(street, z):
                 (re.fullmatch(r"[A-Z]?\d+[A-Z0-9]*", t[-1], re.I)) or (len(t[-1]) == 1 and t[-1].isalpha() and t[-1].upper() not in DIR)):
             unit = t[-1].upper(); s = " ".join(t[:-1])                               # 'Aster Ct 9'
     hns = []
-    m = re.match(r"^(\d+)-(\d+)\s+(.*)$", s) or re.match(r"^(\d+)\s+(\d{3,})\s+(.*)$", s)
+    m = (re.match(r"^(\d+)-(\d+)\s+(.*)$", s) or re.match(r"^(\d+)\s+(\d{3,})\s+(.*)$", s)
+         or re.match(r"(?i)^(\d+)\s+(?:and|&)\s+(\d+)\s+(.*)$", s))               # '330 AND 400 Valley Rd\'
     if m and not re.match(r"(?i)^(st|nd|rd|th)\b", m.group(3)):
         hns = [m.group(1), m.group(2)]; s = m.group(1) + " " + m.group(3)            # '19768 19800 S Elm Ave'
     m = re.match(r"^(\d+)([A-Z])\s+(.*)$", s, re.I)
@@ -227,6 +273,11 @@ def sweep_by_apn(base, z, state, apn, county, maxd=10):
                 return c, ca, d, "APN+street sweep"
     return None
 
+def relaxed_ok(unit, hn):
+    """A source unit may be dropped when SiftMap's record has none ONLY when it is plainly noise: the
+    unit repeats the house number ('9 Woodchuck Way # 9'). A real unit that SiftMap lacks stays a miss."""
+    return nu(unit) == nu(hn)
+
 def by_house(street, city, state, z, county):
     base, unit, zz, hns = clean_src(street, z)
     if not hns:
@@ -253,7 +304,8 @@ def by_house(street, city, state, z, county):
                 r = difflib.SequenceMatcher(None, key_, core(ca["street"])).ratio()
                 if r < 0.80: continue
                 cu = cand_unit(ca["street"])
-                if unit and nu(cu) != nu(unit): continue                              # a different unit is a different property
+                if unit and cu is None and not relaxed_ok(unit, hn): continue         # SiftMap has no unit: only noise may be dropped
+                if unit and cu is not None and nu(cu) != nu(unit): continue           # a different unit is a different property
                 if not unit and cu: continue
                 best.append((r, c, ca))
     out = []
@@ -278,6 +330,13 @@ def by_house(street, city, state, z, county):
     return c, ca, d, how
 
 def match(street, city, state, z, apn, county):
+    """Try the street as written; a row that carries 'a/k/a <number> ...' then tries each alias too."""
+    for variant in alias_variants(street):
+        r = _match1(variant, city, state, z, apn, county)
+        if r: return r
+    return None
+
+def _match1(street, city, state, z, apn, county):
     base, unit, zz, hns = clean_src(street, z)
     r = quick(street, city, state, zz or z)
     r = r or (by_apn(apn, state, county) if apn else None)

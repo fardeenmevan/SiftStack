@@ -10,6 +10,11 @@ from foreclosure_listings.models import SourceSpec  # noqa: F401  (re-exported f
 
 STATE = "PA"
 
+# SiftMap address stage (2026-12-06): the 12-06 run shipped ~85 PA rows that were never checked against SiftMap and
+# had to be corrected by hand. Matched rows ship SiftMap's own street, city, ZIP and APN; a row it cannot match
+# is held for review. The first run is slow (about an hour); hits are cached for good.
+SIFTMAP_ADDRESS = True
+
 _FAMILIES = ("specs_logs", "specs_countysuite", "specs_civilview", "specs_bid4assets",
              "specs_realauction", "specs_county_a", "specs_county_b")
 
