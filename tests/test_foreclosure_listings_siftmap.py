@@ -210,6 +210,15 @@ def test_canonicalize_ships_siftmaps_spelling_on_copies_and_leaves_the_ledger_ke
     assert "x" not in orig.raw and not orig.warnings
 
 
+def test_canonicalize_keeps_the_house_number_when_siftmap_holds_the_parcel_under_a_bare_street():
+    # Venango 925 W FIRST STREET, parcel 16,012.-115..-000: SiftMap stores it as "Cowell Ave".
+    l = listing("1", street="925 W FIRST STREET", city="OIL CITY", zip_="16301")
+    l.siftmap = rec(street="Cowell Ave", city="Oil City")
+    out = sm.canonicalize([l])[0]
+    assert out.street == "925 W FIRST STREET"
+    assert (out.city, out.zip) == ("OIL CITY", "16301")      # the county's whole address ships
+
+
 def test_the_live_lookup_distinguishes_no_record_from_no_answer():
     """lookup_live raises on a non-200 and returns None only on a genuine miss."""
     import sift_address_check as sa

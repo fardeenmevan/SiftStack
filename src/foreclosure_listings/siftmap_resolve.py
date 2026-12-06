@@ -413,8 +413,13 @@ def canonicalize(listings: list) -> list:
         c = replace(l)
         c.raw, c.warnings = dict(l.raw), list(l.warnings)
         rec = l.siftmap
-        if rec and rec.get("street"):
-            c.street, c.unit = rec["street"], ""    # SiftMap's string, unit included, verbatim
+        if rec and rec.get("street") and not (
+                re.match(r"^\d", l.street.strip()) and not re.match(r"^\d", rec["street"].strip())):
+            # SiftMap's string, unit included, verbatim. EXCEPT when SiftMap holds the parcel under a
+            # bare street name and the county gave a real house number (Venango 925 W First St,
+            # parcel 16,012.-115..-000, is "Cowell Ave" in SiftMap): the house number is the better
+            # address and the APN column still carries the parcel.
+            c.street, c.unit = rec["street"], ""
             if rec.get("city"):
                 c.city = rec["city"]
             if rec.get("zip"):
