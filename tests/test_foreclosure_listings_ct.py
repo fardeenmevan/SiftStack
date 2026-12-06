@@ -145,7 +145,8 @@ class PublicNoticeParseTests(unittest.TestCase):
         L = o.listings[0]
         self.assertEqual((L.county, L.state, L.street), ("Montville", "CT", "12 Example Road"))
         self.assertEqual(notes.build_note(L, common_url=pn.SPEC.common_url),
-                         "Montville County, CT Foreclosure Sale 12-19-2026, Auction URL connecticutpublicnotices.com")
+                         "Montville County, CT Foreclosure Sale 12-19-2026, Auction URL connecticutpublicnotices.com "
+                         "Docket Number: KNL-CV-25-1234567-S")
 
     def test_no_address_or_no_date_is_filtered_with_a_reason_not_rejected(self):
         noaddr = ("LEGAL NOTICE FORECLOSURE AUCTION SALE Docket No. KNL-CV-25-7654321-S Case Name: A v. B "

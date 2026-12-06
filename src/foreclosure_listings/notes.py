@@ -56,4 +56,10 @@ def build_note(listing, *, common_url: str = "") -> str:
     url = strip_scheme(listing.listing_url or common_url)
 
     parts = [p for p in (f"{head} {middle}".strip(), f"Auction URL {url}" if url else "") if p]
-    return ", ".join(parts)
+    note = ", ".join(parts)
+    # A source with no per-listing page (the CT public notices are one search page) names the docket
+    # instead, so a caller can find the notice: "..., Auction URL host Docket Number: KNL-CV-25-123-S".
+    case = normalize.clean_text(getattr(listing, "case_number", ""))
+    if (getattr(listing, "raw", None) or {}).get("notes_docket") and case:
+        note += f" Docket Number: {case}"
+    return note

@@ -351,7 +351,7 @@ def _group_to_listing(members, ctx):
         listing_url=f"{SITE}",
         sale_type=sale_type,
         raw={"kind": e["kind"], "town_as_published": e.get("town", ""), "town_how": how,
-             "county_is_town": True,
+             "county_is_town": True, "notes_docket": True,
              "alias_city": (e.get("town", "") if e.get("town", "").strip().lower() != (town or "").lower() else ""),
              "paper": newest["n"]["paper"], "run_dates": [d.isoformat() for d in runs],
              "sale_dates_seen": [d.isoformat() for d in dates_seen],
