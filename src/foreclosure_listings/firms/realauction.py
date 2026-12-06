@@ -118,6 +118,18 @@ _CITY_LINE_RE = re.compile(
 # The state counts only after a comma. Without that, the last two letters of a road
 # name ("BEULAH RD 32514") read as a state "RD" and the row was rejected as WRONG_STATE.
 
+# Berks PA writes the unit on the SECOND address line, ahead of the city: "UNIT 4E, ADING" (the
+# clerk's field also truncates the city, here "READING"). Such a line never matches the city-line
+# pattern, so the whole line was dropped and the unit with it.
+_UNIT_LEAD_RE = re.compile(r"^\s*(?:UNIT|APT\.?|APARTMENT|STE\.?|SUITE|#)\s*#?\s*([A-Za-z0-9-]+)\s*,\s*(.*)$", re.I)
+
+
+def peel_unit_from_city_line(city_line: str):
+    """``(unit, rest of the line)``; unit is "" when the line does not lead with one."""
+    m = _UNIT_LEAD_RE.match(city_line or "")
+    return (m.group(1).upper(), m.group(2).strip()) if m else ("", city_line)
+
+
 # Township-range-section legal descriptions sold as "addresses" ("22 1N 12W").
 _LEGAL_DESC_RE = re.compile(r"^\d+\s+\d+[NS]\s+\d+[EW]\b", re.I)
 # A house number run into the street name: "20ROXANNE", "508HIGH", "471634TH".
@@ -692,6 +704,7 @@ class RealAuction:
 
         vals = self._address_values(rows)
         street_raw, city_line = self._split_address(rows)
+        line_unit, city_line = peel_unit_from_city_line(city_line)
         m = _CITY_LINE_RE.match(city_line) if city_line else None
         state = ((m.group("state") or "").upper()) if m else ""
         if state and state != self.state:
@@ -737,7 +750,7 @@ class RealAuction:
 
         street, unit = split_trailing_unit(street_raw)
         street, extra = normalize.extract_unit(street)
-        unit = unit or extra
+        unit = unit or extra or (line_unit if street else "")
         street = add_grid_ordinal(street)
 
         url_host = self.url_host or host

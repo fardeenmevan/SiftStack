@@ -111,6 +111,15 @@ def test_zip_plus_four_without_a_dash_and_no_zip():
     assert (l.city, l.zip) == ("Quincy", "")
 
 
+def test_unit_on_the_city_line_is_kept_not_dropped():
+    # Berks PA, 1517 Hill Rd: the second line is "UNIT 4E, ADING" (truncated city).
+    l = _listing("UNIT 4E, ADING")
+    assert l.unit == "4E" and l.street.startswith("2459")
+    assert ra.peel_unit_from_city_line("UNIT 4E, READING, PA 19602") == ("4E", "READING, PA 19602")
+    assert ra.peel_unit_from_city_line("READING, PA 19602") == ("", "READING, PA 19602")
+    assert _listing("UNIT 4E, AKRON, OH 44303").zip == "44303"
+
+
 STARK_DATE = """<table id="_ctl0_ContentPlaceHolder1_dlSales"><tr>
 <td class="detailStyle"><table><tr><td><span class="titleStyle">Case #:</span><br />2026CV00945</td>
 <td><span class="titleStyle">Appraised</span><br />$198,000.00</td>
