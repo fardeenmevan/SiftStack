@@ -75,7 +75,12 @@ def run_dir(state: str, run_date: str, *, complete: bool = True) -> Path:
     return ROOT / name / f"{name} New Listings {run_date}{suffix}"
 
 
-def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
+RUN_WIDE_FILES = ("_rejects.csv", "_filtered.csv", "_needs_review.csv", "_still_held.csv",
+                  "_suppressed.csv", "_updates.csv", "_merge_map.csv",
+                  "_SUMMARY.txt", "run_manifest.json")
+
+
+def prepare_run_dir(state: str, run_date: str, source_keys, *, partial: bool = False) -> Path:
     """Create this run's folder, and make sure nothing older is left in it.
 
     A run folder is named for its date, so a second run on the same day lands
@@ -88,6 +93,11 @@ def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
     So every artifact a complete run produces is cleared up front. Losing a
     previous attempt's partial output is the cheaper mistake -- it is still in
     the snapshot archive, and --replay can rebuild it.
+
+    ``partial=True`` is a re-run of SOME sources into today's folder (``--sources``). It clears only
+    those sources' own CSVs: every other source's file and the run-wide files (summary, manifest,
+    rejects, filtered ...) stay, and ``load_prior`` / ``merge_partial`` fold this run into them. A
+    source that fails again still loses its stale file, so the leak above cannot reopen.
     """
     plain = run_dir(state, run_date, complete=True)
     marked = run_dir(state, run_date, complete=False)
@@ -103,9 +113,8 @@ def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
     plain.mkdir(parents=True, exist_ok=True)
 
     stale = [f"{key}.csv" for key in source_keys]
-    stale += ["_rejects.csv", "_filtered.csv", "_needs_review.csv", "_still_held.csv",
-              "_suppressed.csv", "_updates.csv", "_merge_map.csv",
-              "_SUMMARY.txt", "run_manifest.json"]
+    if not partial:
+        stale += list(RUN_WIDE_FILES)
     for name in stale:
         try:
             (plain / name).unlink()
@@ -118,6 +127,88 @@ def prepare_run_dir(state: str, run_date: str, source_keys) -> Path:
     # ledger already records as shipped, so deleting it here loses those rows
     # for good. write_skiptrace_csv adds to it instead.
     return plain
+
+
+_ROW_FILES = ("_rejects.csv", "_filtered.csv", "_suppressed.csv", "_updates.csv", "_merge_map.csv")
+
+
+def _read_rows(path: Path) -> tuple:
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            reader = csv.DictReader(fh)
+            return list(reader.fieldnames or []), list(reader)
+    except FileNotFoundError:
+        return [], []
+
+
+def load_prior(out_dir: Path) -> dict:
+    """What an earlier attempt today left in the folder, read BEFORE this run writes anything.
+
+    ``{"manifest": dict | None, "files": {name: (columns, rows)}}``. Nothing here is trusted
+    blindly: a missing or unreadable manifest just means there is nothing to merge into.
+    """
+    out_dir = Path(out_dir)
+    manifest = None
+    try:
+        manifest = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    return {"manifest": manifest, "files": {n: _read_rows(out_dir / n) for n in _ROW_FILES}}
+
+
+def _row_sources(row: dict) -> set:
+    for col in ("Source", "Sources", "sources"):
+        if col in row and (row[col] or "").strip():
+            return {p.strip() for p in row[col].split(",") if p.strip()}
+    return set()
+
+
+def merge_partial(result, out_dir: Path, prior: dict, retried: set) -> None:
+    """Fold a partial re-run into the folder's earlier results.
+
+    * ``result.sources``: the retried sources replace their earlier entries, every other source
+      keeps the outcome it had, so the summary and verdict describe the whole state.
+    * the row files: earlier rows that belong ONLY to retried sources are dropped (this run
+      re-wrote them), everything else is kept, then this run's rows are added.
+    * ``result.deliverable``: the numeric counts add up (the retried sources' properties are
+      disjoint from the earlier ones, except where two publishers list one house).
+
+    Call it after every row file has been written for this run and before the manifest and
+    summary are written.
+    """
+    from foreclosure_listings.models import SourceResult
+    out_dir = Path(out_dir)
+    manifest = (prior or {}).get("manifest")
+    if manifest:
+        fields = set(SourceResult.__dataclass_fields__)
+        old = [SourceResult(**{k: v for k, v in s.items() if k in fields})
+               for s in manifest.get("sources", [])]
+        new_by_key = {s.key: s for s in result.sources}
+        merged, seen = [], set()
+        for s in old:
+            merged.append(new_by_key.get(s.key, s))
+            seen.add(s.key)
+        merged += [s for s in result.sources if s.key not in seen]
+        result.sources = merged
+        before = manifest.get("deliverable") or {}
+        for k, v in list(result.deliverable.items()):
+            ov = before.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and isinstance(ov, int):
+                result.deliverable[k] = v + ov
+    for name in _ROW_FILES:
+        cols, old_rows = (prior or {}).get("files", {}).get(name, ([], []))
+        if not old_rows:
+            continue
+        new_cols, new_rows = _read_rows(out_dir / name)
+        keep = []
+        for row in old_rows:
+            srcs = _row_sources(row)
+            if srcs and srcs <= retried:
+                continue
+            keep.append(row)
+        seen_rows = {tuple(sorted(r.items())) for r in new_rows}
+        keep = [r for r in keep if tuple(sorted(r.items())) not in seen_rows]
+        _write_rows(out_dir / name, new_cols or cols, keep + new_rows)
 
 
 def _fmt(value) -> str:

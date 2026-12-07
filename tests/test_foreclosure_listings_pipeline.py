@@ -197,6 +197,27 @@ def test_a_second_run_ships_nothing():
     assert stats2.suppressed and "first seen" in stats2.suppressed[0]["Reason"]
 
 
+def test_siftmap_is_not_asked_about_houses_the_ledger_already_shipped():
+    """Only a listing the ledger would call KNOWN is set aside; new, moved, reopened and street-less
+    rows still go through SiftMap, and the original order is restored for the ledger."""
+    from foreclosure_listings import run as run_mod
+    book = _ledger()
+    old = L(street="1 Old St", zip="35201")
+    moved = L(street="2 Moved St", zip="35202", sale_date=date(2026, 10, 15))
+    _s, _st, v = ledger_mod.apply(book, [old, moved], today=TODAY, run_date="2026-09-22")
+    ledger_mod.commit(book, v, run_date="2026-09-22")
+
+    rows = [L(street="1 Old St", zip="35201"),                                  # known
+            L(street="2 Moved St", zip="35202", sale_date=date(2026, 11, 12)),   # sale moved
+            L(street="3 New St", zip="35203"),                                  # new
+            L(street="", zip="35204")]                                          # no street
+    known = run_mod.already_shipped_ids(rows, book, TODAY)
+    assert known == {id(rows[0])}
+    survivors = [rows[2], rows[1], rows[3]]          # whatever SiftMap kept, any order
+    assert run_mod.restore_order(rows, survivors, known) == rows
+    assert run_mod.restore_order(rows, [rows[1]], known) == [rows[0], rows[1]]   # a dropped one stays dropped
+
+
 def test_a_changed_sale_date_ships_again_once():
     """Fardeen, 2026-10-14: a new sale date is a new listing, later or earlier."""
     book = _ledger()
@@ -848,6 +869,49 @@ def test_ma_logs_report_reads_its_own_columns():
     assert "TERMINAL" in impl._to_listing(dead, "sha", 0)[0].filter_reason
     gone = dict(row, **{"Sale Date": "11/06/26 Cancelled"})
     assert "cancelled" in impl._to_listing(gone, "sha", 0)[0].filter_reason
+
+
+def test_a_partial_rerun_keeps_the_other_sources_and_merges_the_summary():
+    """--sources re-runs a few sources into today's folder. It must not wipe the other sources'
+    files or the run-wide files, and the verdict has to describe every source."""
+    import tempfile, pathlib
+    from foreclosure_listings.models import RunResult, SourceResult
+    head = "﻿Source,Case Number,Sale Date,County,Street,City,Reason\n"
+    root = pathlib.Path(tempfile.mkdtemp())
+    old_root = writers.ROOT
+    writers.ROOT = root
+    try:
+        marked = writers.run_dir("PA", "2026-01-02", complete=False)
+        marked.mkdir(parents=True)
+        (marked / "alpha.csv").write_text("alpha rows\n", encoding="utf-8")
+        (marked / "beta.csv").write_text("stale beta\n", encoding="utf-8")
+        first = RunResult(state="PA", run_date="2026-01-02", out_dir=str(marked), sources=[
+            SourceResult(key="alpha", status="ok", rows_seen=10, listings=9, new_listings=5),
+            SourceResult(key="beta", status="blocked", detail="429")],
+            deliverable={"new": 5, "known": 1})
+        writers.write_manifest(first, marked)
+        (marked / "_filtered.csv").write_text(
+            head + "alpha,1,2026-02-01,X,1 A St,T,early\nbeta,2,2026-02-01,X,2 B St,T,old beta\n",
+            encoding="utf-8")
+        prior = writers.load_prior(marked)
+        out = writers.prepare_run_dir("PA", "2026-01-02", ["beta"], partial=True)
+        assert out == writers.run_dir("PA", "2026-01-02", complete=True)
+        assert (out / "alpha.csv").read_text(encoding="utf-8") == "alpha rows\n"   # untouched
+        assert not (out / "beta.csv").exists()                                      # stale, cleared
+        assert (out / "run_manifest.json").exists() and (out / "_filtered.csv").exists()
+        second = RunResult(state="PA", run_date="2026-01-02", out_dir=str(out), sources=[
+            SourceResult(key="beta", status="ok", rows_seen=4, listings=3, new_listings=2)],
+            deliverable={"new": 2, "known": 0})
+        (out / "_filtered.csv").write_text(head + "beta,3,2026-02-01,X,3 B St,T,new beta\n",
+                                           encoding="utf-8")
+        writers.merge_partial(second, out, prior, {"beta"})
+        assert [s.key for s in second.sources] == ["alpha", "beta"]
+        assert second.complete, "beta is ok now, so the whole folder is complete"
+        assert second.deliverable["new"] == 7
+        rows = list(csv.DictReader(open(out / "_filtered.csv", encoding="utf-8-sig")))
+        assert [r["Reason"] for r in rows] == ["early", "new beta"], rows   # old beta row replaced
+    finally:
+        writers.ROOT = old_root
 
 
 def test_unit_no_is_not_the_unit():

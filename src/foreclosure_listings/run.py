@@ -271,8 +271,25 @@ def _run_source(spec, ctx, out_dir, *, replay: str = "", dry_run: bool = False):
 # ── the deliverable ────────────────────────────────────────────────────
 
 
+def already_shipped_ids(listings, book, today) -> set:
+    """ids of listings the ledger already holds with the same sale date (it would suppress them).
+
+    Read-only. A listing with no street, or one the ledger would call new, moved or reopened, is
+    never in the set, so the worst a wrong answer here can do is cost one SiftMap lookup.
+    """
+    return {id(l) for l in listings
+            if (l.street or "").strip() and book.classify(l, today=today).kind == ledger_mod.KNOWN}
+
+
+def restore_order(original, checked, set_aside_ids) -> list:
+    """``checked`` (what survived the SiftMap stages) plus the set-aside listings, in ``original``'s
+    order: the ledger relies on listings arriving sorted by sale date."""
+    alive = {id(l) for l in checked} | set(set_aside_ids)
+    return [l for l in original if id(l) in alive]
+
+
 def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
-                       reemit_rescheduled=True, verify_all=False, extra_filtered=None):
+                       reemit_rescheduled=True, verify_all=False, extra_filtered=None, refreshed=None):
     """SiftMap parcel check -> Smarty -> merge -> ledger -> the skip-trace CSV.
 
     ``extra_filtered`` receives the listings the SiftMap parcel check drops
@@ -291,6 +308,21 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
     # Parcel check first: it removes land and street-less rows, so nothing below
     # (Smarty, the merge key, the ledger) ever sees a listing with no street. A
     # state whose listings carry no parcel number skips it entirely.
+    #
+    # Houses the ledger already holds with the same sale date are set aside first: they cannot
+    # ship, so spending a SiftMap lookup on them is pure waste (a normal day was re-checking the
+    # whole sale calendar to find a handful of new properties). They still flow through the merge
+    # and the ledger as before and are suppressed there. Only a listing whose own key is KNOWN is
+    # set aside; anything the ledger would call new, moved or reopened is looked up as always, so
+    # a disagreement between this check and the later one can only cost a lookup, never a row.
+    book = ledger_mod.Ledger(ledger_mod.default_path())
+    known_ids = set() if verify_all else already_shipped_ids(kept, book, today)
+    if known_ids:
+        logger.info("siftmap: %d of %d listings already shipped (same sale date), not looked up again",
+                    len(known_ids), len(kept))
+    original = list(kept)
+    kept = [l for l in kept if id(l) not in known_ids]
+
     sift_cache = siftmap_mod.SiftCache(siftmap_mod.default_cache_path())
     kept, dropped, sift = siftmap_mod.resolve(kept, state=state, cache=sift_cache)
     if extra_filtered is not None:
@@ -319,6 +351,10 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
                         addr_stats.land_dropped, addr_stats.errors)
         if addr_stats.notes:
             logger.error("siftmap address: %s", addr_stats.notes[0])
+
+    # Put the set-aside listings back in their original order (the ledger relies on sale-date order).
+    if known_ids:
+        kept = restore_order(original, kept, known_ids)
 
     cache = smarty_mod.SmartyCache(smarty_mod.default_cache_path())
     stats = smarty_mod.resolve(kept, cache=cache, state=state,
@@ -358,7 +394,6 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
         if reason:
             unverified[id(listing)] = reason
 
-    book = ledger_mod.Ledger(ledger_mod.default_path())
     # What auction.com / Xome / ROUP already delivered through the Auction-Pipeline.
     external = external_seen.load(state)
     to_ship, lstats, verdicts = ledger_mod.apply(
@@ -437,7 +472,8 @@ def _build_deliverable(result, kept, specs, out_dir, *, state, run_date, today,
                    "notes": stats.notes},
     }
     for sr in result.sources:
-        sr.new_listings = sum(1 for l in to_ship if sr.key in (l.source or ""))
+        if refreshed is None or sr.key in refreshed:     # a partial re-run leaves the others' counts alone
+            sr.new_listings = sum(1 for l in to_ship if sr.key in (l.source or ""))
     return path
 
 
@@ -534,8 +570,17 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         ctx.playwright = transports.PlaywrightTransport(proxy_url=proxy_url)
 
     out_dir = writers.run_dir(state, run_date)
+    # --sources re-runs SOME sources into today's folder: keep the others' files and merge into
+    # the earlier summary instead of wiping the folder (a full-state run still starts clean).
+    partial = bool(sources) and not dry_run
+    prior = None
     if not dry_run:
-        out_dir = writers.prepare_run_dir(state, run_date, [s.key for s in specs])
+        if partial:
+            # A folder an earlier attempt marked _INCOMPLETE is the one to merge into.
+            marked = writers.run_dir(state, run_date, complete=False)
+            plain = writers.run_dir(state, run_date, complete=True)
+            prior = writers.load_prior(marked if marked.exists() else plain)
+        out_dir = writers.prepare_run_dir(state, run_date, [s.key for s in specs], partial=partial)
     result.out_dir = str(out_dir)
 
     logger.info("%s: %d source(s), sales on or after %s (lead %d days)",
@@ -609,6 +654,16 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
     if dry_run:
         return result
 
+    retried = {s.key for s in result.sources}
+    if partial and prior and prior.get("manifest"):
+        # The folder's verdict (and so its name) must describe every source, not just these.
+        fields = set(SourceResult.__dataclass_fields__)
+        old_sources = [SourceResult(**{k: v for k, v in s.items() if k in fields})
+                       for s in prior["manifest"].get("sources", [])]
+        mine = {s.key: s for s in result.sources}
+        result.sources = ([mine.get(s.key, s) for s in old_sources]
+                          + [s for s in result.sources if s.key not in {o.key for o in old_sources}])
+
     # An incomplete run says so in the folder name, so a partial pull is
     # obvious in a file browser without opening anything.
     if not result.complete:
@@ -625,7 +680,8 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
         _build_deliverable(result, kept, specs, out_dir, state=state.upper(),
                            run_date=run_date, today=today,
                            reemit_rescheduled=reemit_rescheduled,
-                           verify_all=verify_all, extra_filtered=all_filtered)
+                           verify_all=verify_all, extra_filtered=all_filtered,
+                           refreshed=retried if partial else None)
     except writers.SkipTraceCheckFailed as exc:
         result.integrity_errors.append(str(exc))
     except Exception as exc:
@@ -651,6 +707,8 @@ def run(state: str, *, sources: str = "", lead_days: int = DEFAULT_LEAD_DAYS,
 
     writers.write_rejects(all_rejects, out_dir)
     writers.write_filtered(all_filtered, out_dir, window_start)
+    if partial and prior:
+        writers.merge_partial(result, out_dir, prior, retried)
     writers.write_manifest(result, out_dir)
     writers.write_summary(result, out_dir, lead_days=lead_days, window_start=window_start)
     writers.append_runs_index(result)
